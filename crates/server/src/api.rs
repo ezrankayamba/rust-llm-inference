@@ -406,6 +406,16 @@ fn complete(
             None => return bad(w, "`prompt` must be a string"),
         }
     };
+    // A template that opens the reply's think block in the prompt (Spark, DeepSeek R1) leaves
+    // the reply without its `<think>`; plain replies get it back, as a model that writes its
+    // own think tag (Qwen3) would give them. Tool replies split the reasoning off either way.
+    let opened = chat
+        && tool_req.is_none()
+        && e.tokenizer
+            .decode(&tokens[tokens.len().saturating_sub(2)..])
+            .trim_end()
+            .ends_with("<think>");
+    let opener = if opened { "<think>" } else { "" };
     if tokens.len() >= app.max_ctx {
         return bad(
             w,
@@ -453,7 +463,7 @@ fn complete(
         let choice = if params.tools.is_some() {
             tool_choice(&out)
         } else if chat {
-            json!({"index": 0, "message": {"role": "assistant", "content": out.text}, "finish_reason": finish_reason(out.finish)})
+            json!({"index": 0, "message": {"role": "assistant", "content": format!("{opener}{}", out.text)}, "finish_reason": finish_reason(out.finish)})
         } else {
             json!({"index": 0, "text": out.text, "finish_reason": finish_reason(out.finish)})
         };
@@ -479,7 +489,10 @@ fn complete(
     };
     http::start_sse(w)?;
     if chat {
-        http::sse_event(w, &chunk(json!({"role": "assistant", "content": ""}), None))?;
+        http::sse_event(
+            w,
+            &chunk(json!({"role": "assistant", "content": opener}), None),
+        )?;
     }
     let mut calls = params
         .tools

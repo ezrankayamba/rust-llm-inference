@@ -434,13 +434,33 @@ fn byte_chars() -> Vec<String> {
 fn tools_model() -> String {
     // Tests run in parallel threads: write it once.
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(write_tools_model).clone()
+    PATH.get_or_init(|| {
+        write_chat_model(
+            "tiny_tools.gguf",
+            "{%- if tools %}<tools></tools><tool_call>{%- endif %}<|im_start|>\
+             {%- if enable_thinking is defined and enable_thinking is false %}",
+        )
+    })
+    .clone()
 }
 
-fn write_tools_model() -> String {
+/// A model whose template is Spark's format, which opens the reply's think block itself.
+fn spark_chat_model() -> String {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        write_chat_model(
+            "tiny_spark_chat.gguf",
+            "{%- set enable_thinking = enable_thinking | default(true) %}<|User|><|Bot|>",
+        )
+    })
+    .clone()
+}
+
+/// A one-layer llama with `template` as its chat template, written to `name`.
+fn write_chat_model(name: &str, template: &str) -> String {
     use rli_gguf::Value as G;
     use rli_gguf::writer::Writer;
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("tiny_tools.gguf");
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let (d, ff, heads, kv_heads) = (64usize, 96usize, 4usize, 2usize);
     let mut tokens: Vec<G> = byte_chars().into_iter().map(G::String).collect();
     let mut types = vec![G::I32(1); tokens.len()];
@@ -475,14 +495,7 @@ fn write_tools_model() -> String {
             G::Array(vec![G::String("xx yy".into())]),
         )
         .kv("tokenizer.ggml.eos_token_id", G::U32(257))
-        .kv(
-            "tokenizer.chat_template",
-            G::String(
-                "{%- if tools %}<tools></tools><tool_call>{%- endif %}<|im_start|>\
-                 {%- if enable_thinking is defined and enable_thinking is false %}"
-                    .into(),
-            ),
-        );
+        .kv("tokenizer.chat_template", G::String(template.into()));
     let mut seed = 0x9e37_79b9u32;
     let mut rand = |n: usize| -> Vec<f32> {
         (0..n)
@@ -516,6 +529,41 @@ fn write_tools_model() -> String {
     }
     w.write(&path).expect("write tools model");
     path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_reply_whose_think_block_the_prompt_opened_starts_with_it() {
+    let srv = start_with(&spark_chat_model(), 2048);
+    let reply = |extra: Value| {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, out) = request(&srv.addr, "POST", "/v1/chat/completions", Some(&body));
+        assert_eq!(status, 200, "{out}");
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let on = reply(json!({}));
+    let content = on["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(content.starts_with("<think>"), "{content:?}");
+    let off = reply(json!({"chat_template_kwargs": {"enable_thinking": false}}));
+    let content = off["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(!content.starts_with("<think>"), "{content:?}");
+    let (_, sse) = request(
+        &srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(
+            &json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3, "stream": true}),
+        ),
+    );
+    let first: Value = serde_json::from_str(
+        sse.lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("an event"),
+    )
+    .unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "<think>");
 }
 
 fn tools_body(extra: Value) -> Value {
