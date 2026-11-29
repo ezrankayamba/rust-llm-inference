@@ -1,7 +1,7 @@
 //! A tools reply as it streams: reasoning, text and `<tool_call>` blocks told apart while the
 //! text arrives in pieces, giving what the whole reply gives once it is complete.
 
-use rli_models::tools::{self, CALL_CLOSE, CALL_OPEN, ToolCall};
+use rli_models::tools::{self, CALL_CLOSE, CALL_OPEN, ToolCall, ToolFormat};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
@@ -56,6 +56,7 @@ pub struct ToolStream {
     buf: String,
     reasoning: Trimmed,
     content: Trimmed,
+    format: ToolFormat,
     pub calls: usize,
 }
 
@@ -71,8 +72,8 @@ fn safe_len(s: &str, marker: &str) -> usize {
 impl ToolStream {
     /// `thinking`: the reply starts with reasoning, which ends at the first `</think>`. Unlike
     /// the whole reply's split, reasoning cut off before `</think>` has already gone out as
-    /// reasoning, and a later `</think>` is text.
-    pub fn new(thinking: bool) -> Self {
+    /// reasoning, and a later `</think>` is text. Calls are read in `format`.
+    pub fn new(thinking: bool, format: ToolFormat) -> Self {
         Self {
             state: if thinking {
                 State::Opening
@@ -82,6 +83,7 @@ impl ToolStream {
             buf: String::new(),
             reasoning: Trimmed::default(),
             content: Trimmed::default(),
+            format,
             calls: 0,
         }
     }
@@ -137,7 +139,7 @@ impl ToolStream {
                 },
                 State::Call => match buf.find(CALL_CLOSE) {
                     Some(i) => {
-                        match tools::parse_call(&buf[..i]) {
+                        match tools::parse_call(&buf[..i], self.format) {
                             Some(c) => {
                                 out.push(Delta::Call(self.calls, c));
                                 self.calls += 1;
@@ -182,7 +184,16 @@ mod tests {
     /// The reply fed in pieces `n` bytes long (at char boundaries), as (reasoning, content,
     /// calls).
     fn run(text: &str, thinking: bool, n: usize) -> (String, String, Vec<ToolCall>) {
-        let mut p = ToolStream::new(thinking);
+        run_as(text, thinking, n, ToolFormat::Hermes)
+    }
+
+    fn run_as(
+        text: &str,
+        thinking: bool,
+        n: usize,
+        format: ToolFormat,
+    ) -> (String, String, Vec<ToolCall>) {
+        let mut p = ToolStream::new(thinking, format);
         let mut deltas = Vec::new();
         let mut start = 0;
         while start < text.len() {
@@ -261,5 +272,25 @@ mod tests {
         // Reasoning that a template opened in the prompt, so the reply has no `<think>`.
         assert_eq!(run("why</think>so", true, 2).0, "why");
         assert_eq!(run("why</think>so", true, 2).1, "so");
+    }
+
+    #[test]
+    fn spark_calls_stream_as_the_whole_reply_reads_them() {
+        let text = "why</think>Ok<tool_call>go<arg_key>page</arg_key><arg_value>home</arg_value>\
+                    </tool_call><tool_call>go<arg_key>page</tool_call>";
+        let (_, whole) = tools::extract_calls(
+            "Ok<tool_call>go<arg_key>page</arg_key><arg_value>home</arg_value></tool_call><tool_call>go<arg_key>page</tool_call>",
+            ToolFormat::Spark,
+        );
+        for n in 1..8 {
+            let (r, c, calls) = run_as(text, true, n, ToolFormat::Spark);
+            assert_eq!(r, "why", "pieces of {n}");
+            assert_eq!(
+                c, "Ok<tool_call>go<arg_key>page</tool_call>",
+                "pieces of {n}"
+            );
+            assert_eq!(calls, whole, "pieces of {n}");
+            assert_eq!(calls[0].arguments, r#"{"page":"home"}"#);
+        }
     }
 }

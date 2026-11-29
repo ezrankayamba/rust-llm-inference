@@ -3,7 +3,7 @@
 
 use crate::http::{self, Request};
 use crate::tool_stream::{Delta, ToolStream};
-use rli_models::tools::{self, Grammar, Tool};
+use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
     Engine, Finish, GenOutput, GenParams, Message, RenderOpts, SamplerConfig, Session,
 };
@@ -169,7 +169,7 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
         }
         return Ok(None);
     };
-    if !engine.chat_defaults.tools {
+    if engine.chat_defaults.tools.is_none() {
         return Err("this model's chat template has no tool-call format".into());
     }
     let tools = tools::parse_tools(v)?;
@@ -280,10 +280,10 @@ fn split_thinking(text: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn tool_choice(out: &GenOutput) -> Value {
+fn tool_choice(out: &GenOutput, format: ToolFormat) -> Value {
     // Calls are read from the answer only: a model may sketch one while it thinks.
     let (thought, answer) = split_thinking(&out.text);
-    let (content, calls) = tools::extract_calls(answer);
+    let (content, calls) = tools::extract_calls(answer, format);
     let finish = match out.finish {
         Finish::Stop if !calls.is_empty() => "tool_calls",
         f => finish_reason(f),
@@ -393,7 +393,7 @@ fn complete(
     let think = thinking.unwrap_or(tool_req.is_none());
     let tokens = if chat {
         let opts = RenderOpts {
-            tools: tool_req.iter().flatten().map(Tool::to_json).collect(),
+            tools: tool_req.iter().flatten().cloned().collect(),
             no_think: e.chat_defaults.thinking && !think,
         };
         match parse_messages(&req) {
@@ -430,10 +430,15 @@ fn complete(
         Ok(p) => p,
         Err(msg) => return bad(w, &msg),
     };
-    // A call the model writes can only be one the schemas allow.
-    params.tools = tool_req
+    // The format a tools reply's calls are read in; a call the model writes can only be one the
+    // schemas allow, where there is a grammar for the format (Hermes; Spark runs unconstrained).
+    let tool_format = tool_req
         .as_deref()
         .filter(|t| !t.is_empty())
+        .and(e.chat_defaults.tools);
+    params.tools = tool_req
+        .as_deref()
+        .filter(|_| tool_format == Some(ToolFormat::Hermes))
         .map(|t| Arc::new(Grammar::new(t)));
     let stream = match boolean(&req, "stream") {
         Ok(s) => s,
@@ -460,8 +465,8 @@ fn complete(
         if out.finish == Finish::Cancelled {
             return Ok(());
         }
-        let choice = if params.tools.is_some() {
-            tool_choice(&out)
+        let choice = if let Some(f) = tool_format {
+            tool_choice(&out, f)
         } else if chat {
             json!({"index": 0, "message": {"role": "assistant", "content": format!("{opener}{}", out.text)}, "finish_reason": finish_reason(out.finish)})
         } else {
@@ -494,10 +499,7 @@ fn complete(
             &chunk(json!({"role": "assistant", "content": opener}), None),
         )?;
     }
-    let mut calls = params
-        .tools
-        .is_some()
-        .then(|| ToolStream::new(e.chat_defaults.thinking && think));
+    let mut calls = tool_format.map(|f| ToolStream::new(e.chat_defaults.thinking && think, f));
     let send = |w: &mut _, d: Delta| {
         delta_json(d)
             .into_iter()
@@ -614,7 +616,7 @@ mod tests {
     fn tool_reply_carries_calls_and_null_content() {
         let text = "<tool_call>\n{\"name\": \"open_form\", \"arguments\": {\"form_id\": \"loan_application\"}}\n</tool_call>\n\
                     <tool_call>\n{\"name\": \"fill_field\", \"arguments\": {\"value\": \"Asha Juma\"}}\n</tool_call>";
-        let c = tool_choice(&reply(text, Finish::Stop));
+        let c = tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes);
         assert_eq!(c["finish_reason"], "tool_calls");
         assert!(c["message"]["content"].is_null());
         let calls = c["message"]["tool_calls"].as_array().unwrap();
@@ -632,7 +634,7 @@ mod tests {
     fn tool_reply_keeps_reasoning_apart_and_ignores_calls_in_it() {
         let text = "<think>\nThey want home. <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call>\n</think>\n\n\
                     <tool_call>\n{\"name\": \"navigate\", \"arguments\": {\"page\": \"home\"}}\n</tool_call>";
-        let c = tool_choice(&reply(text, Finish::Stop));
+        let c = tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes);
         let calls = c["message"]["tool_calls"].as_array().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["function"]["name"], "navigate");
@@ -647,11 +649,14 @@ mod tests {
 
     #[test]
     fn tool_reply_without_calls_is_plain_text() {
-        let c = tool_choice(&reply("Sawa.", Finish::Stop));
+        let c = tool_choice(&reply("Sawa.", Finish::Stop), ToolFormat::Hermes);
         assert_eq!(c["finish_reason"], "stop");
         assert_eq!(c["message"]["content"], "Sawa.");
         assert!(c["message"].get("tool_calls").is_none());
-        let broken = tool_choice(&reply("<tool_call>{oops</tool_call>", Finish::Stop));
+        let broken = tool_choice(
+            &reply("<tool_call>{oops</tool_call>", Finish::Stop),
+            ToolFormat::Hermes,
+        );
         assert_eq!(broken["message"]["content"], "<tool_call>{oops</tool_call>");
     }
 
@@ -688,9 +693,9 @@ mod tests {
             c
         };
         for (thinking, text) in texts {
-            let want = strip_ids(tool_choice(&reply(text, Finish::Stop)));
+            let want = strip_ids(tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes));
             for n in 1..=text.len() {
-                let mut p = ToolStream::new(thinking);
+                let mut p = ToolStream::new(thinking, ToolFormat::Hermes);
                 let mut deltas = Vec::new();
                 let mut start = 0;
                 while start < text.len() {

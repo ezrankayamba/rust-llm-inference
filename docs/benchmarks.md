@@ -4243,3 +4243,24 @@ Logits with `--precise` against `scripts/ref_forward.py` (written from the model
 `modeling_spark.py`): 4.2e-5 on a 12-token prompt, 9.7e-5 on 1013 tokens (past the 512-position
 window on 27 of 36 layers), batched and `--per-token` alike; the reference without the window
 was 15.3 off on the long prompt. Tokenizer 17/17 against HF, chat template 4/4 against its Jinja.
+
+## 2026-11-29: Spark-X2.6-4B on the 60 tool-call cases (M4, CPU)
+
+Spark's own call format (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>`), with no
+grammar: the constraint knows only Qwen's JSON. v3 prompt, `--digits`, temperature 0, CPU (the
+GPU backends refuse `spark2_5`), one run each:
+
+    python3 scripts/eval_tool_calls.py --url ... --cases scripts/tool_cases.json --digits --max-tokens 512 [--think --max-tokens 2048]
+
+| thinking | right | mean | median | max | reply tokens |
+|---|---|---|---|---|---|
+| off | 35/60 | 1.43 s | 1.24 s | 4.96 s | 25 |
+| on | 51/60 | 11.04 s | 8.41 s | 59.03 s | 129 |
+
+Against Qwen3-8B's 56/60 thinking off (2026-11-21, Metal). Every reply parsed; the misses are
+the model's. Thinking off, it answers 15 requests in Swahili text instead of calling a tool
+(often saying it acted: "Tumewasilisha fomu yako"), never calls `submit_form` (it navigates to
+the form instead), drops the `navigate` a request opens with, and twice adds an empty `phone`
+fill. Thinking on, 7 of its 9 misses are a dropped first or last call (the `navigate`, or the
+`submit_form` after the fields), and "Nifungulie maombi ya mkopo" submits the form. The thinking
+run shared the CPU with the test suite for a while, so its latency is high by some amount.

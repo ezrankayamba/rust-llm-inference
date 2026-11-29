@@ -54,7 +54,7 @@ Workspace crates (dependencies flow downward only):
   (SPM and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
   sequences, `split_seq`, V3's over Unicode classes generated into `unicode_classes.rs` by
   `scripts/gen_unicode_classes.py`), `chat.rs` (format chosen by
-  fingerprinting the GGUF Jinja template, default system text read from it), `sampler.rs`, `tools.rs` (OpenAI tools in Qwen's Hermes format: schema subset, rendering, `<tool_call>`
+  fingerprinting the GGUF Jinja template, default system text read from it), `sampler.rs`, `tools.rs` (OpenAI tools in Qwen's Hermes format, and Spark's `ToolFormat` parsed without a grammar: schema subset, rendering, `<tool_call>`
   parsing, and the byte-level grammar that masks logits inside a call; `Constraint::jump` gives the text
   it forces, which `Engine::generate` evaluates in one batch with the token sampled before it), and `engine.rs` (the generation API the
   binaries share, including KV prefix reuse, `stop.rs`'s stop strings, and speculative decoding with an

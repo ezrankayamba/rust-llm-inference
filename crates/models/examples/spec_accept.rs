@@ -36,7 +36,7 @@ fn main() {
     let tools = parse_tools(&cases["tools"]).unwrap();
     let grammar = Arc::new(Grammar::new(&tools));
     let opts = RenderOpts {
-        tools: tools.iter().map(|t| t.to_json()).collect(),
+        tools: tools.clone(),
         no_think: true,
     };
     let table = TokenTable::new(&draft.tokenizer);

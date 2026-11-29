@@ -1,6 +1,7 @@
 //! OpenAI-style function tools for templates in the Hermes format Qwen2.5 and Qwen3 were trained
 //! on: definitions go into the system turn inside `<tools></tools>`, and the model answers with
-//! `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks.
+//! `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks. Spark's templates do the
+//! same with their own call syntax ([`ToolFormat::Spark`]), which has no grammar yet.
 //!
 //! Only a subset of JSON Schema is accepted: an object whose properties are all required strings,
 //! optionally limited to an enum. Anything else is an error rather than ignored, so a client
@@ -32,6 +33,15 @@ pub struct ToolCall {
     pub name: String,
     /// The arguments object as compact JSON, as OpenAI's `function.arguments` carries it.
     pub arguments: String,
+}
+
+/// How a template's model writes a call inside a `<tool_call>` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolFormat {
+    /// `{"name": ..., "arguments": {...}}` (Qwen2.5, Qwen3).
+    Hermes,
+    /// `name<arg_key>k</arg_key><arg_value>v</arg_value>...` (Spark X2.5/X2.6).
+    Spark,
 }
 
 /// Properties per function: constrained decoding tracks the keys written in a 64-bit mask.
@@ -199,37 +209,66 @@ impl Tool {
     /// `json.dumps` with its default `", "` and `": "` separators and the client's key order.
     /// Properties follow `required`, the only order the request keeps.
     pub fn to_json(&self) -> String {
-        let mut f = format!("{{\"name\": {}", json_str(&self.name));
+        format!(
+            "{{\"type\": \"function\", \"function\": {}}}",
+            self.function_json(", ", ": ")
+        )
+    }
+
+    /// The function object alone, compact, as Spark's template writes it:
+    /// `tool.function | tojson(separators=(',', ':'))`.
+    pub fn to_compact_json(&self) -> String {
+        self.function_json(",", ":")
+    }
+
+    /// `{"name": ..., "description": ..., "parameters": ..., "strict": ...}` with `item` between
+    /// members and `key` after each key.
+    fn function_json(&self, item: &str, key: &str) -> String {
+        let field = |k: &str, v: &str| format!("\"{k}\"{key}{v}");
+        let mut f = vec![field("name", &json_str(&self.name))];
         if let Some(d) = &self.description {
-            f += &format!(", \"description\": {}", json_str(d));
+            f.push(field("description", &json_str(d)));
         }
         let props: Vec<String> = self
             .params
             .iter()
             .map(|p| {
-                let mut s = format!("{}: {{\"type\": \"string\"", json_str(&p.name));
+                let mut s = vec![field("type", "\"string\"")];
                 if let Some(values) = &p.values {
                     let v: Vec<String> = values.iter().map(|v| json_str(v)).collect();
-                    s += &format!(", \"enum\": [{}]", v.join(", "));
+                    s.push(field("enum", &format!("[{}]", v.join(item))));
                 }
-                s + "}"
+                format!("{}{key}{{{}}}", json_str(&p.name), s.join(item))
             })
             .collect();
         let required: Vec<String> = self.params.iter().map(|p| json_str(&p.name)).collect();
-        f += &format!(
-            ", \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}], \"additionalProperties\": false}}",
-            props.join(", "),
-            required.join(", ")
-        );
+        let parameters = [
+            field("type", "\"object\""),
+            field("properties", &format!("{{{}}}", props.join(item))),
+            field("required", &format!("[{}]", required.join(item))),
+            field("additionalProperties", "false"),
+        ];
+        f.push(field(
+            "parameters",
+            &format!("{{{}}}", parameters.join(item)),
+        ));
         if let Some(s) = self.strict {
-            f += &format!(", \"strict\": {s}");
+            f.push(field("strict", &s.to_string()));
         }
-        format!("{{\"type\": \"function\", \"function\": {f}}}}}")
+        format!("{{{}}}", f.join(item))
     }
 }
 
-/// A `<tool_call>` block's JSON, if it is `{"name": string, "arguments": object}`.
-pub fn parse_call(body: &str) -> Option<ToolCall> {
+/// The call a `<tool_call>` block holds, if it is one in `format`.
+pub fn parse_call(body: &str, format: ToolFormat) -> Option<ToolCall> {
+    match format {
+        ToolFormat::Hermes => parse_hermes(body),
+        ToolFormat::Spark => parse_spark(body),
+    }
+}
+
+/// `{"name": string, "arguments": object}`.
+fn parse_hermes(body: &str) -> Option<ToolCall> {
     let v: Value = serde_json::from_str(body.trim()).ok()?;
     let m = v.as_object()?;
     let name = m.get("name")?.as_str()?;
@@ -241,9 +280,43 @@ pub fn parse_call(body: &str) -> Option<ToolCall> {
     })
 }
 
+/// `name<arg_key>k</arg_key><arg_value>v</arg_value>...`, whitespace allowed around the tags.
+/// Values are the text between their tags (the template writes strings as they are), and a key
+/// may appear once.
+fn parse_spark(body: &str) -> Option<ToolCall> {
+    const KEY: &str = "<arg_key>";
+    let body = body.trim();
+    let (name, mut rest) = body.split_at(body.find(KEY).unwrap_or(body.len()));
+    let name = name.trim_end();
+    if !valid_name(name) {
+        return None;
+    }
+    let mut args = Map::new();
+    while !rest.is_empty() {
+        let (k, r) = rest.strip_prefix(KEY)?.split_once("</arg_key>")?;
+        let (v, r) = r
+            .trim_start()
+            .strip_prefix("<arg_value>")?
+            .split_once("</arg_value>")?;
+        let k = k.trim();
+        if k.is_empty()
+            || args
+                .insert(k.to_owned(), Value::String(v.to_owned()))
+                .is_some()
+        {
+            return None;
+        }
+        rest = r.trim_start();
+    }
+    Some(ToolCall {
+        name: name.to_owned(),
+        arguments: Value::Object(args).to_string(),
+    })
+}
+
 /// Splits generated text into the text outside `<tool_call>` blocks (trimmed) and the calls.
-/// A block that is unclosed or doesn't hold a call's JSON stays in the text as it was.
-pub fn extract_calls(text: &str) -> (String, Vec<ToolCall>) {
+/// A block that is unclosed or doesn't hold a call in `format` stays in the text as it was.
+pub fn extract_calls(text: &str, format: ToolFormat) -> (String, Vec<ToolCall>) {
     let mut calls = Vec::new();
     let mut rest = String::new();
     let mut s = text;
@@ -252,7 +325,7 @@ pub fn extract_calls(text: &str) -> (String, Vec<ToolCall>) {
         let Some(close) = after.find(CALL_CLOSE) else {
             break;
         };
-        match parse_call(&after[..close]) {
+        match parse_call(&after[..close], format) {
             Some(c) => {
                 calls.push(c);
                 rest += &s[..open];
@@ -890,7 +963,7 @@ mod tests {
     #[test]
     fn extracts_one_call_and_the_text_around_it() {
         let text = "Sure.\n<tool_call>\n{\"name\": \"go\", \"arguments\": {\"page\": \"home\"}}\n</tool_call>";
-        let (content, calls) = extract_calls(text);
+        let (content, calls) = extract_calls(text, ToolFormat::Hermes);
         assert_eq!(content, "Sure.");
         assert_eq!(
             calls,
@@ -905,7 +978,7 @@ mod tests {
     fn extracts_several_calls() {
         let text = "<tool_call>\n{\"name\": \"a\", \"arguments\": {}}\n</tool_call>\n\
                     <tool_call>\n{\"name\": \"b\", \"arguments\": {\"x\": \"1\"}}\n</tool_call>";
-        let (content, calls) = extract_calls(text);
+        let (content, calls) = extract_calls(text, ToolFormat::Hermes);
         assert_eq!(content, "");
         let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
@@ -921,13 +994,14 @@ mod tests {
             "<tool_call>\n{\"name\": \"a\", \"arguments\": {}}",
             "</tool_call><tool_call>",
         ] {
-            let (content, calls) = extract_calls(text);
+            let (content, calls) = extract_calls(text, ToolFormat::Hermes);
             assert!(calls.is_empty(), "{text}");
             assert_eq!(content, text.trim(), "{text}");
         }
         // A good call after a bad one is still found.
         let (content, calls) = extract_calls(
             "<tool_call>oops</tool_call><tool_call>{\"name\": \"a\", \"arguments\": {}}</tool_call>",
+            ToolFormat::Hermes,
         );
         assert_eq!(
             (content.as_str(), calls.len()),
@@ -1268,5 +1342,42 @@ mod tests {
             "{allowed:?}"
         );
         assert!(!allowed.is_empty());
+    }
+
+    #[test]
+    fn spark_calls_parse_and_malformed_ones_stay_text() {
+        let text = "Sawa.<tool_call>fill_field<arg_key>field_id</arg_key><arg_value>amount</arg_value>\n\
+                    <arg_key>value</arg_key><arg_value>500000</arg_value></tool_call>\
+                    <tool_call>submit_form</tool_call>";
+        let (content, calls) = extract_calls(text, ToolFormat::Spark);
+        assert_eq!(content, "Sawa.");
+        assert_eq!(
+            calls,
+            [
+                ToolCall {
+                    name: "fill_field".into(),
+                    arguments: r#"{"field_id":"amount","value":"500000"}"#.into(),
+                },
+                ToolCall {
+                    name: "submit_form".into(),
+                    arguments: "{}".into(),
+                },
+            ]
+        );
+        for bad in [
+            "fill_field<arg_key>a</arg_key>",
+            "fill_field<arg_key>a</arg_key><arg_value>1</arg_value><arg_key>a</arg_key><arg_value>2</arg_value>",
+            "fill field",
+            "<arg_key>a</arg_key><arg_value>1</arg_value>",
+            "x<arg_value>1</arg_value>",
+        ] {
+            assert_eq!(parse_call(bad, ToolFormat::Spark), None, "{bad}");
+        }
+        // Not JSON's format, nor JSON in Spark's.
+        assert_eq!(
+            parse_call(r#"{"name": "a", "arguments": {}}"#, ToolFormat::Spark),
+            None
+        );
+        assert_eq!(parse_call("a", ToolFormat::Hermes), None);
     }
 }

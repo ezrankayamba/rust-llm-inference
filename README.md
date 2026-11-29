@@ -97,6 +97,9 @@ or `"none"` are rejected with a 400. With `stream`, calls arrive as OpenAI's `de
 once each block closes, and Qwen3 reasoning as `delta.reasoning_content`. While the model writes a call, its
 sampling is constrained so the call can only name a listed function, give each of its keys once
 and pick enum values from their lists. Qwen3 answers tools requests without thinking first.
+Spark X2.5/X2.6 templates take tools too, in their own call format
+(`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
+constraint: the grammar knows only Qwen's JSON form.
 
 ```sh
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d @- <<'JSON'

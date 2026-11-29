@@ -2,6 +2,7 @@
 //! template text is fingerprinted to pick one of the common formats below, and any default system
 //! text it carries is read from it, so models get what their authors wrote without per-model code.
 
+use crate::tools::{Tool, ToolFormat};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,9 +82,9 @@ impl Rendered {
 /// What a request adds to the conversation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderOpts {
-    /// Tool definitions as JSON (`Tool::to_json`), written into the system turn. Only ChatML
-    /// templates with a Hermes tools block (`ChatDefaults::tools`) take them.
-    pub tools: Vec<String>,
+    /// Tool definitions, written into the system turn by templates with a tool format
+    /// (`ChatDefaults::tools`): ChatML's Hermes block and Spark's.
+    pub tools: Vec<Tool>,
     /// Opens the reply with an empty think block, as Qwen3's template does for
     /// `enable_thinking=false`, so the model answers without reasoning first.
     pub no_think: bool,
@@ -117,8 +118,8 @@ pub struct ChatDefaults {
     pub system: Option<String>,
     /// Llama 3.x always writes a system turn with this cutoff and today's date.
     pub knowledge_cutoff: Option<String>,
-    /// The template has Qwen's (Hermes) tools block: `<tools>` definitions, `<tool_call>` replies.
-    pub tools: bool,
+    /// The template's tool format, if it has one: `<tools>` definitions, `<tool_call>` replies.
+    pub tools: Option<ToolFormat>,
     /// The template can open a reply with an empty think block (Qwen3's `enable_thinking`).
     pub thinking: bool,
     /// DeepSeek V3-family think tags.
@@ -134,9 +135,12 @@ impl ChatDefaults {
             knowledge_cutoff: (template == ChatTemplate::Llama3)
                 .then(|| llama3_cutoff(jinja))
                 .flatten(),
-            tools: template == ChatTemplate::ChatMl
-                && jinja.contains("<tools>")
-                && jinja.contains("<tool_call>"),
+            tools: match template {
+                _ if !(jinja.contains("<tools>") && jinja.contains("<tool_call>")) => None,
+                ChatTemplate::ChatMl => Some(ToolFormat::Hermes),
+                ChatTemplate::Spark if jinja.contains("<arg_key>") => Some(ToolFormat::Spark),
+                _ => None,
+            },
             thinking: matches!(template, ChatTemplate::ChatMl | ChatTemplate::Spark)
                 && jinja.contains("enable_thinking"),
             think: match template {
@@ -236,7 +240,7 @@ impl ChatTemplate {
         self.render_with(messages, defaults, today, &RenderOpts::default())
     }
 
-    /// [`render`](Self::render) with tools (ChatML only) and a think switch (ChatML and Spark).
+    /// [`render`](Self::render) with tools and a think switch (ChatML and Spark).
     pub fn render_with(
         self,
         messages: &[Message],
@@ -266,7 +270,7 @@ impl ChatTemplate {
                     r.text += TOOLS_HEAD;
                     for t in &opts.tools {
                         r.text += "\n";
-                        r.push_opaque(t);
+                        r.push_opaque(&t.to_json());
                     }
                     r.text += TOOLS_TAIL;
                 } else if let Some(sys) = &defaults.system
@@ -442,6 +446,14 @@ impl ChatTemplate {
                 r.text += SPARK_SYSTEM;
                 if think {
                     r.text += SPARK_EFFORT;
+                }
+                if !opts.tools.is_empty() {
+                    r.text += "\n\n## Tools\nYou have access to the following functions:\n<tools>";
+                    for t in &opts.tools {
+                        r.text += "\n";
+                        r.push_opaque(&t.to_compact_json());
+                    }
+                    r.text += "\n</tools>";
                 }
                 let mut messages = messages;
                 if let Some((m, rest)) = messages.split_first()
@@ -770,7 +782,12 @@ mod tests {
 
     fn tools_opts() -> RenderOpts {
         RenderOpts {
-            tools: vec![r#"{"type": "function", "function": {"name": "go"}}"#.into()],
+            tools: vec![Tool {
+                name: "go".into(),
+                description: None,
+                strict: None,
+                params: Vec::new(),
+            }],
             no_think: true,
         }
     }
@@ -780,21 +797,21 @@ mod tests {
         let msgs = [Message::new("system", "S"), Message::new("user", "U")];
         let r =
             ChatTemplate::ChatMl.render_with(&msgs, &ChatDefaults::default(), "", &tools_opts());
+        let go = r#"{"type": "function", "function": {"name": "go", "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}}}"#;
         assert_eq!(
             r.text,
-            "<|im_start|>system\nS\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+            format!(
+                "<|im_start|>system\nS\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
              You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n\
-             {\"type\": \"function\", \"function\": {\"name\": \"go\"}}\n</tools>\n\n\
+             {go}\n</tools>\n\n\
              For each function call, return a json object with function name and arguments within \
-             <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": \
-             <args-json-object>}\n</tool_call><|im_end|>\n\
+             <tool_call></tool_call> XML tags:\n<tool_call>\n{{\"name\": <function-name>, \"arguments\": \
+             <args-json-object>}}\n</tool_call><|im_end|>\n\
              <|im_start|>user\nU<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
         );
         let opaque: Vec<&str> = r.opaque.iter().map(|x| &r.text[x.clone()]).collect();
-        assert_eq!(
-            opaque,
-            [r#"{"type": "function", "function": {"name": "go"}}"#]
-        );
+        assert_eq!(opaque, [go]);
         let untrusted: Vec<&str> = r.untrusted.iter().map(|x| &r.text[x.clone()]).collect();
         assert_eq!(untrusted, ["S", "U"]);
     }
@@ -826,10 +843,10 @@ mod tests {
     fn detects_qwen3_tools_and_thinking_switch() {
         let qwen3 = "{%- if tools %}<tools></tools><tool_call>{%- if enable_thinking is defined %}<|im_start|>";
         let d = ChatDefaults::from_jinja(ChatTemplate::ChatMl, qwen3);
-        assert!(d.tools && d.thinking);
+        assert!(d.tools == Some(ToolFormat::Hermes) && d.thinking);
         let smol = "{{'<|im_start|>' + message['role']}}";
         let d = ChatDefaults::from_jinja(ChatTemplate::ChatMl, smol);
-        assert!(!d.tools && !d.thinking);
+        assert!(d.tools.is_none() && !d.thinking);
     }
 
     /// Expected texts from Spark-X2.6-4B's chat_template.jinja through jinja2.
@@ -838,7 +855,7 @@ mod tests {
         let jinja = "{%- set enable_thinking = enable_thinking | default(true) %}<|User|><|Bot|>";
         assert_eq!(ChatTemplate::detect(jinja), Some(ChatTemplate::Spark));
         let d = ChatDefaults::from_jinja(ChatTemplate::Spark, jinja);
-        assert!(d.thinking && !d.tools);
+        assert!(d.thinking && d.tools.is_none());
         let msgs = [
             Message::new("system", "Be brief."),
             Message::new("user", "Hi"),
@@ -867,6 +884,66 @@ mod tests {
             format!(
                 "{b}<|System|>\nyou are a helpful assistant.{e}{b}<|User|>Hi{e}{b}<|Bot|></think>"
             )
+        );
+    }
+
+    /// Expected texts from Spark-X2.6-4B's chat_template.jinja through jinja2, with Hugging
+    /// Face's `tojson` (it takes `separators`).
+    #[test]
+    fn spark_writes_tools_compact_after_its_system_text() {
+        let tools = crate::tools::parse_tools(&serde_json::json!([
+            {"type": "function", "function": {"name": "fill_field", "description": "Fill a \"field\".",
+                "parameters": {"type": "object", "properties": {
+                    "field_id": {"type": "string", "enum": ["amount", "phone"]},
+                    "value": {"type": "string"}},
+                "required": ["field_id", "value"], "additionalProperties": false}, "strict": true}},
+            {"type": "function", "function": {"name": "submit_form", "parameters": {"type": "object",
+                "properties": {}, "required": [], "additionalProperties": false}}}
+        ]))
+        .unwrap();
+        let d = ChatDefaults {
+            thinking: true,
+            tools: Some(ToolFormat::Spark),
+            ..Default::default()
+        };
+        let msgs = [
+            Message::new("system", "You fill forms."),
+            Message::new("user", "Hi"),
+        ];
+        let (b, e) = ("<｜start▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
+        let defs = "{\"name\":\"fill_field\",\"description\":\"Fill a \\\"field\\\".\",\"parameters\":\
+             {\"type\":\"object\",\"properties\":{\"field_id\":{\"type\":\"string\",\"enum\":\
+             [\"amount\",\"phone\"]},\"value\":{\"type\":\"string\"}},\"required\":[\"field_id\",\
+             \"value\"],\"additionalProperties\":false},\"strict\":true}\n{\"name\":\"submit_form\",\
+             \"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[],\
+             \"additionalProperties\":false}}";
+        let opts = |no_think| RenderOpts {
+            tools: tools.clone(),
+            no_think,
+        };
+        let r = ChatTemplate::Spark.render_with(&msgs, &d, "", &opts(true));
+        assert_eq!(
+            r.text,
+            format!(
+                "{b}<|System|>\nyou are a helpful assistant.\n\n## Tools\nYou have access to the \
+                 following functions:\n<tools>\n{defs}\n</tools>\n\nYou fill forms.{e}{b}<|User|>Hi\
+                 {e}{b}<|Bot|></think>"
+            )
+        );
+        assert_eq!(r.opaque.len(), 2);
+        let thinking = ChatTemplate::Spark.render_with(&msgs[1..], &d, "", &opts(false));
+        assert_eq!(
+            thinking.text,
+            format!(
+                "{b}<|System|>\nyou are a helpful assistant.{SPARK_EFFORT}\n\n## Tools\nYou have \
+                 access to the following functions:\n<tools>\n{defs}\n</tools>{e}{b}<|User|>Hi{e}\
+                 {b}<|Bot|><think>"
+            )
+        );
+        let jinja = "<tools><tool_call><arg_key>{%- set enable_thinking = true %}<|User|><|Bot|>";
+        assert_eq!(
+            ChatDefaults::from_jinja(ChatTemplate::Spark, jinja).tools,
+            Some(ToolFormat::Spark)
         );
     }
 }
