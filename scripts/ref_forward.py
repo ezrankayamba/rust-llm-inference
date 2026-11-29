@@ -1,5 +1,5 @@
-"""Independent NumPy forward pass for llama/qwen2/qwen3(-moe)/deepseek2 GGUFs, to check the
-engine's logits.
+"""Independent NumPy forward pass for llama/qwen2/qwen3(-moe)/deepseek2/spark2_5 GGUFs, to check
+the engine's logits.
 
 usage: python scripts/ref_forward.py <model.gguf> <comma-separated token ids> <engine_logits.f32> [ref_out.f32]
        (needs `pip install gguf numpy`; get ids + logits from the `dump_logits` example)
@@ -7,7 +7,7 @@ usage: python scripts/ref_forward.py <model.gguf> <comma-separated token ids> <e
 Dequantization comes from the reference `gguf` package; the transformer math follows the HF
 reference implementations (GGUF llama Q/K are pre-permuted, so llama uses adjacent-pair RoPE).
 DeepSeek follows HF's modeling_deepseek (V2 and V3) as written: full keys and values per head,
-not the engine's latent cache.
+not the engine's latent cache. Spark follows its modeling_spark.py (needs scipy for erf).
 """
 import sys
 
@@ -51,7 +51,7 @@ def rms(x, w):
 freq_factors = W("rope_freqs.weight").astype(np.float64) if "rope_freqs.weight" in T else 1.0
 
 
-def rope(x):  # x: [seq, heads, hd]; rotates the first rope_dim dims
+def rope(x, theta=theta, rope_dim=rope_dim):  # x: [seq, heads, hd]; rotates the first rope_dim dims
     seq = x.shape[0]
     inv = theta ** (-np.arange(0, rope_dim, 2, dtype=np.float64) / rope_dim) / freq_factors
     ang = np.arange(seq)[:, None] * inv[None]
@@ -131,6 +131,42 @@ def ds_attention(p, h):
     return o @ W(p + "attn_output.weight").T
 
 
+def spark_layer(i, x):
+    """HF Spark2_5DecoderLayer: fused QKV, per-layer-type RoPE (NeoX halves of the rotated
+    dims), a 512-position sliding window on most layers, a sigmoid gate per head on the attention
+    output, then a GELU (erf) gated FFN."""
+    from scipy.special import erf
+
+    p = f"blk.{i}."
+    sliding = kv[f"{arch}.attention.sliding_window_pattern"][i]
+    th = kv[f"{arch}.rope.freq_base_swa"] if sliding else theta
+    rd = kv.get(f"{arch}.rope.dimension_count_swa", hd) if sliding else rope_dim
+    h = rms(x, W(p + "attn_norm.weight"))
+    qkv = h @ W(p + "attn_qkv.weight").T
+    qd, kd = n_head * hd, n_kv * hd
+    q = qkv[:, :qd].reshape(seq, n_head, hd)
+    k = qkv[:, qd:qd + kd].reshape(seq, n_kv, hd)
+    v = qkv[:, qd + kd:].reshape(seq, n_kv, hd)
+    q, k = rope(q, th, rd), rope(k, th, rd)
+    rep = n_head // n_kv
+    k, v = np.repeat(k, rep, 1), np.repeat(v, rep, 1)
+    m = mask.copy()
+    if sliding:
+        qi, ki = np.arange(seq)[:, None], np.arange(seq)[None]
+        m[qi - ki >= kv[f"{arch}.attention.sliding_window"]] = -np.inf
+    att = np.einsum("qhd,khd->hqk", q, k) / np.sqrt(hd) + m
+    att = np.exp(att - att.max(-1, keepdims=True))
+    att /= att.sum(-1, keepdims=True)
+    o = np.einsum("hqk,khd->qhd", att, v)
+    gate = 1 / (1 + np.exp(-(h @ W(p + "attn_gate.weight").T)))
+    o = (o * gate[:, :, None]).reshape(seq, -1)
+    x = x + o @ W(p + "attn_output.weight").T
+    h = rms(x, W(p + "ffn_norm.weight"))
+    g = h @ W(p + "ffn_gate.weight").T
+    gelu = 0.5 * g * (1 + erf(g / np.sqrt(2)))
+    return x + (gelu * (h @ W(p + "ffn_up.weight").T)) @ W(p + "ffn_down.weight").T
+
+
 def ds_route(logits, bias):
     """HF MoEGate: experts and weights per token, for V2 (softmax) and V3 (sigmoid + bias)."""
     k_used = kv[f"{arch}.expert_used_count"]
@@ -159,6 +195,9 @@ x = emb[ids].astype(np.float64)
 seq = len(ids)
 mask = np.triu(np.full((seq, seq), -np.inf), 1)
 for i in range(L):
+    if arch == "spark2_5":
+        x = spark_layer(i, x)
+        continue
     p = f"blk.{i}."
     h = rms(x, W(p + "attn_norm.weight"))
     if arch == "deepseek2":

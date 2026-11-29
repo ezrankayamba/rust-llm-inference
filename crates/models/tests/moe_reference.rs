@@ -4,7 +4,8 @@
 //! for the stacks). `tiny_deepseek_v2` and `_v3` have DeepSeek's latent attention with YaRN and
 //! its MoE: V2 as files converted before llama.cpp split `attn_kv_b`, with softmax routing; V3
 //! with low-rank queries, split `attn_k_b` / `attn_v_b`, and sigmoid routing with a bias within
-//! expert groups.
+//! expert groups. `tiny_spark` is dense: Spark's fused QKV, head gates, GELU FFN and an
+//! 8-position window that the 24-token prompt runs past.
 
 use rli_models::Engine;
 
@@ -79,6 +80,12 @@ fn deepseek_v2_matches_reference_logits() {
 fn deepseek_v3_matches_reference_logits() {
     check("tiny_deepseek_v3");
     check_pass("tiny_deepseek_v3", 0, true);
+}
+
+#[test]
+fn spark_matches_reference_logits() {
+    check("tiny_spark");
+    check_pass("tiny_spark", 0, true);
 }
 
 /// Full and partial (1 of 2 layers) GPU offload must reproduce the same logits. With the `cuda`

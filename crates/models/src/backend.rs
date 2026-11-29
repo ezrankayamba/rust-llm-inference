@@ -81,6 +81,13 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     if layers == 0 {
         return Ok(());
     }
+    // Sliding windows, per-layer rotations, head gates and GeGLU have no GPU kernels yet.
+    if model.cfg.arch == crate::config::Arch::Spark2_5 {
+        return Err(BackendError(format!(
+            "{} has no GPU kernels yet",
+            model.cfg.arch_name
+        )));
+    }
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
         return crate::metal::attach(model, layers);

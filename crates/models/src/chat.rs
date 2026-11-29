@@ -21,10 +21,23 @@ pub enum ChatTemplate {
     /// `<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>` after the system text (DeepSeek V3,
     /// R1 and V3.1, which differ in their think tags: [`ChatDefaults::think`]).
     DeepSeek3,
+    /// `<｜start▁of▁sentence｜><|User|>...<｜end▁of▁sentence｜>` turns after a system turn that
+    /// always holds the template's own text, and `<|Bot|>` replies that open a think block
+    /// (iFlytek Spark X2.5/X2.6).
+    Spark,
 }
 
 /// DeepSeek's end of a reply in its templates.
 const DS_EOS: &str = "<｜end▁of▁sentence｜>";
+
+/// Spark's turn opener.
+const SPARK_BOS: &str = "<｜start▁of▁sentence｜>";
+/// Spark's system text, before the client's; with thinking on (its template's default,
+/// `thinking_effort=high`) it ends with the effort instructions.
+const SPARK_SYSTEM: &str = "you are a helpful assistant.";
+const SPARK_EFFORT: &str = "\n`thinking_effort` guides on how much to think in your thinking channel \
+     (not including the response channel), supported values include `low` and `high`.\n\
+     Now the system is invoked with `thinking_effort=high`.";
 
 /// How a DeepSeek V3-family template opens a reply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,7 +137,8 @@ impl ChatDefaults {
             tools: template == ChatTemplate::ChatMl
                 && jinja.contains("<tools>")
                 && jinja.contains("<tool_call>"),
-            thinking: template == ChatTemplate::ChatMl && jinja.contains("enable_thinking"),
+            thinking: matches!(template, ChatTemplate::ChatMl | ChatTemplate::Spark)
+                && jinja.contains("enable_thinking"),
             think: match template {
                 ChatTemplate::DeepSeek3 if jinja.contains("<｜Assistant｜><think>") => {
                     Think::Open
@@ -210,6 +224,7 @@ impl ChatTemplate {
             t if t.contains("<<SYS>>") => Some(Self::Llama2),
             t if t.contains("[INST]") => Some(Self::Mistral),
             t if t.contains("<｜User｜>") => Some(Self::DeepSeek3),
+            t if t.contains("<|User|>") && t.contains("<|Bot|>") => Some(Self::Spark),
             t if t.contains("'User: '") && t.contains("'Assistant:'") => Some(Self::DeepSeek2),
             _ => None,
         }
@@ -221,7 +236,7 @@ impl ChatTemplate {
         self.render_with(messages, defaults, today, &RenderOpts::default())
     }
 
-    /// [`render`](Self::render) with tools and a think switch, which only ChatML applies.
+    /// [`render`](Self::render) with tools (ChatML only) and a think switch (ChatML and Spark).
     pub fn render_with(
         self,
         messages: &[Message],
@@ -417,6 +432,49 @@ impl ChatTemplate {
                 if defaults.think == Think::Open {
                     r.text += "<think>\n";
                 }
+            }
+            Self::Spark => {
+                // The first system message joins the template's own system text; later ones
+                // get turns of their own.
+                let think = !opts.no_think;
+                r.text += SPARK_BOS;
+                r.text += "<|System|>\n";
+                r.text += SPARK_SYSTEM;
+                if think {
+                    r.text += SPARK_EFFORT;
+                }
+                let mut messages = messages;
+                if let Some((m, rest)) = messages.split_first()
+                    && m.role == "system"
+                {
+                    r.text += "\n\n";
+                    r.push_untrusted(&m.content);
+                    messages = rest;
+                }
+                r.text += DS_EOS;
+                for m in messages {
+                    let (tag, content) = match m.role.as_str() {
+                        "system" | "developer" => ("<|System|>\n", m.content.as_str()),
+                        "user" => ("<|User|>", m.content.as_str()),
+                        // Without the reasoning (a client sends back the text after it), the
+                        // template writes a closed think block.
+                        "assistant" => {
+                            let c = m.content.as_str();
+                            ("<|Bot|></think>", c.rsplit("</think>").next().unwrap_or(c))
+                        }
+                        _ => continue,
+                    };
+                    r.text += SPARK_BOS;
+                    r.text += tag;
+                    r.push_untrusted(content);
+                    r.text += DS_EOS;
+                }
+                r.text += SPARK_BOS;
+                r.text += if think {
+                    "<|Bot|><think>"
+                } else {
+                    "<|Bot|></think>"
+                };
             }
         }
         r
@@ -772,5 +830,43 @@ mod tests {
         let smol = "{{'<|im_start|>' + message['role']}}";
         let d = ChatDefaults::from_jinja(ChatTemplate::ChatMl, smol);
         assert!(!d.tools && !d.thinking);
+    }
+
+    /// Expected texts from Spark-X2.6-4B's chat_template.jinja through jinja2.
+    #[test]
+    fn spark_renders_its_template_with_thinking_on_and_off() {
+        let jinja = "{%- set enable_thinking = enable_thinking | default(true) %}<|User|><|Bot|>";
+        assert_eq!(ChatTemplate::detect(jinja), Some(ChatTemplate::Spark));
+        let d = ChatDefaults::from_jinja(ChatTemplate::Spark, jinja);
+        assert!(d.thinking && !d.tools);
+        let msgs = [
+            Message::new("system", "Be brief."),
+            Message::new("user", "Hi"),
+            Message::new("assistant", "<think>greet</think>Hello!"),
+            Message::new("user", "2+2?"),
+        ];
+        let (b, e) = ("<｜start▁of▁sentence｜>", "<｜end▁of▁sentence｜>");
+        assert_eq!(
+            ChatTemplate::Spark.render(&msgs, &d, "").text,
+            format!(
+                "{b}<|System|>\nyou are a helpful assistant.\n`thinking_effort` guides on how \
+                 much to think in your thinking channel (not including the response channel), \
+                 supported values include `low` and `high`.\nNow the system is invoked with \
+                 `thinking_effort=high`.\n\nBe brief.{e}{b}<|User|>Hi{e}{b}<|Bot|></think>\
+                 Hello!{e}{b}<|User|>2+2?{e}{b}<|Bot|><think>"
+            )
+        );
+        let off = RenderOpts {
+            no_think: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ChatTemplate::Spark
+                .render_with(&msgs[1..2], &d, "", &off)
+                .text,
+            format!(
+                "{b}<|System|>\nyou are a helpful assistant.{e}{b}<|User|>Hi{e}{b}<|Bot|></think>"
+            )
+        );
     }
 }

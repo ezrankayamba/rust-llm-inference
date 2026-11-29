@@ -13,6 +13,9 @@ pub enum Arch {
     /// DeepSeek V2 and V3 (GGUF `deepseek2`): multi-head latent attention (`Config::mla`) and
     /// MoE with shared experts after `n_dense_lead` dense layers.
     Deepseek2,
+    /// iFlytek's Spark X2.5/X2.6 (GGUF `spark2_5`): fused QKV, a sigmoid gate per head on the
+    /// attention output, a GELU-gated FFN, and sliding-window layers (`Config::swa`).
+    Spark2_5,
 }
 
 impl Arch {
@@ -24,6 +27,7 @@ impl Arch {
             "qwen2moe" => Arch::Qwen2Moe,
             "qwen3moe" => Arch::Qwen3Moe,
             "deepseek2" => Arch::Deepseek2,
+            "spark2_5" => Arch::Spark2_5,
             other => return Err(Error::Format(format!("unsupported architecture {other:?}"))),
         })
     }
@@ -33,6 +37,18 @@ impl Arch {
     pub fn neox_rope(self) -> bool {
         !matches!(self, Arch::Llama | Arch::Deepseek2)
     }
+}
+
+/// Sliding-window attention on some layers (Spark): a query there sees only the last `window`
+/// positions, itself included, and those layers rotate `rope_dim` dims by `theta` where the
+/// others take `Config::rope_dim` and `Config::rope_theta`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swa {
+    pub window: usize,
+    pub theta: f32,
+    pub rope_dim: usize,
+    /// Per layer, whether it slides.
+    pub layers: Vec<bool>,
 }
 
 /// How router logits become expert weights.
@@ -119,6 +135,7 @@ pub struct Config {
     pub n_group_used: usize,
     pub mla: Option<Mla>,
     pub yarn: Option<Yarn>,
+    pub swa: Option<Swa>,
 }
 
 impl Config {
@@ -170,6 +187,23 @@ impl Config {
             }),
             _ => None,
         };
+        let swa = match g.get(&key("attention.sliding_window_pattern")) {
+            Some(v) => {
+                let layers = v
+                    .as_array()
+                    .and_then(|a| a.iter().map(|b| b.as_bool()).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| {
+                        Error::Format(format!("{arch_name}: bad sliding_window_pattern"))
+                    })?;
+                Some(Swa {
+                    window: g.usize(&key("attention.sliding_window"))?,
+                    theta: g.f32(&key("rope.freq_base_swa"))?,
+                    rope_dim: opt("rope.dimension_count_swa").unwrap_or(head_dim),
+                    layers,
+                })
+            }
+            None => None,
+        };
         let cfg = Self {
             arch,
             n_embd,
@@ -206,6 +240,7 @@ impl Config {
             n_group_used: opt("expert_group_used_count").unwrap_or(1).max(1),
             mla,
             yarn,
+            swa,
             n_expert,
             n_expert_used: opt("expert_used_count").unwrap_or(0),
             norm_topk: match arch {
@@ -291,6 +326,23 @@ impl Config {
             if sizes.iter().any(Option::is_none) || m.kv_lora > 1 << 16 {
                 return bad("latent attention size overflows".into());
             }
+        }
+        if let Some(w) = &self.swa
+            && (w.window == 0
+                || w.layers.len() != self.n_layer
+                || !(w.theta.is_finite() && w.theta > 0.0)
+                || !w.rope_dim.is_multiple_of(2)
+                || w.rope_dim > self.head_dim)
+        {
+            return bad(format!(
+                "bad sliding window: {} positions, {} layer flags for {} layers, theta {}, \
+                 rope dimension {}",
+                w.window,
+                w.layers.len(),
+                self.n_layer,
+                w.theta,
+                w.rope_dim
+            ));
         }
         if let Some(y) = &self.yarn
             && !(y.factor.is_finite() && y.factor >= 1.0 && y.orig_ctx > 0 && y.log_mul.is_finite())

@@ -32,6 +32,28 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     }
 }
 
+/// The error function, to within 1.5e-7 (Abramowitz and Stegun 7.1.26); std has none.
+pub fn erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let poly = t
+        * (0.254_829_6
+            + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152_1 + t * 1.061_405_4))));
+    (1.0 - poly * (-x * x).exp()).copysign(x)
+}
+
+/// The exact GELU, `x * Φ(x)` (PyTorch's default, not its tanh approximation).
+#[inline]
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// `gate[i] = gelu(gate[i]) * up[i]`: the GeGLU activation, in place.
+pub fn geglu(gate: &mut [f32], up: &[f32]) {
+    for (g, &u) in gate.iter_mut().zip(up) {
+        *g = gelu(*g) * u;
+    }
+}
+
 pub fn add_assign(acc: &mut [f32], x: &[f32]) {
     for (a, &v) in acc.iter_mut().zip(x) {
         *a += v;
@@ -85,6 +107,22 @@ impl Rope<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gelu_matches_known_values() {
+        // `0.5 * x * (1 + math.erf(x / sqrt(2)))` in Python's float64.
+        for (x, want) in [
+            (-3.0, -0.004_049_694),
+            (-1.0, -0.158_655_25),
+            (-0.1, -0.046_017_216),
+            (0.0, 0.0),
+            (0.5, 0.345_731_23),
+            (1.0, 0.841_344_8),
+            (2.5, 2.484_475_8),
+        ] {
+            assert!((gelu(x) - want).abs() < 1e-6, "gelu({x}) = {}", gelu(x));
+        }
+    }
 
     #[test]
     fn softmax_sums_to_one_and_is_shift_invariant() {

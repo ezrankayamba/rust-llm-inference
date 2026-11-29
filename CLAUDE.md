@@ -16,7 +16,7 @@ tensors, kernels, the GGUF loader, and model graphs are all implemented here.
 | Backends | CPU SIMD (baseline, always built) → Apple Metal → CUDA |
 | Weight format | GGUF only, memory-mapped |
 | Quantization | F16/BF16 (reference path), Q4_0/Q8_0, then K-quants (Q4_K, Q5_K, Q6_K); Q4_1/Q5_0/Q5_1 also load (Q4_K_M files contain Q5_0); NVFP4 (ModelOpt checkpoints: a UE4M3 scale per 16 E2M1 weights and a per-tensor `.scale` that multiplies `W x`, applied by the CPU after the matvec and by the GPU kernels through `Gpu::set_scale`; NVFP4 experts are routed on the CPU; their BF16 `lm_head` has GPU matvec and f32 matmul kernels; on CUDA, int8 activations unless `--fp4-acts`) |
-| Models | Llama family (Llama 2/3, Mistral, Qwen dense), then MoE (Mixtral, Qwen-MoE, DeepSeek V2/V3: CPU, Metal and CUDA) |
+| Models | Llama family (Llama 2/3, Mistral, Qwen dense), then MoE (Mixtral, Qwen-MoE, DeepSeek V2/V3: CPU, Metal and CUDA); Spark X2.5/X2.6 (`spark2_5`: CPU only, the GPU backends refuse it) |
 | Interfaces | CLI and an OpenAI-compatible HTTP server (`/v1/chat/completions`, SSE streaming) |
 | Layout | Cargo workspace; GPU backends behind cargo features |
 | Toolchain | Latest stable Rust, pinned in `rust-toolchain.toml`; SIMD via `std::arch` intrinsics |
@@ -47,7 +47,9 @@ Workspace crates (dependencies flow downward only):
 - **rli-gguf** (`crates/gguf`): mmap GGUF parser; tensor offsets are absolute file offsets, and
   weights stay zero-copy. `writer.rs` is a minimal writer for tests.
 - **rli-models** (`crates/models`): `config.rs` (`Arch`: Llama, Qwen2, Qwen3, Qwen2Moe, Qwen3Moe,
-  Deepseek2 with `Mla`, `Yarn`, `Gating` and expert groups),
+  Deepseek2 with `Mla`, `Yarn`, `Gating` and expert groups; Spark2_5 with `Swa`: sliding-window
+  layers with their own rotation, a fused QKV read as three row ranges, a sigmoid gate per head
+  on the attention output, GeGLU),
   `model.rs` (decoder forward, KV `Session`, MoE routing, the `Accelerator` trait), `tokenizer.rs`
   (SPM and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
   sequences, `split_seq`, V3's over Unicode classes generated into `unicode_classes.rs` by

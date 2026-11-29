@@ -203,6 +203,11 @@ fn corrupted_deepseek_v3_header_never_panics() {
     check("tiny_deepseek_v3");
 }
 
+#[test]
+fn corrupted_spark_header_never_panics() {
+    check("tiny_spark");
+}
+
 /// The byte offset just past the first occurrence of `needle` in a header.
 fn after(bytes: &[u8], needle: &str) -> usize {
     let n = needle.as_bytes();

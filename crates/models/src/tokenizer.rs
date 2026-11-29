@@ -24,6 +24,9 @@ enum PreTokenizer {
     DeepSeekLlm,
     /// DeepSeek V3's sequence of splits.
     DeepSeek3,
+    /// Spark's: DeepSeek V3's, except that punctuation takes no newlines after it, a newline is
+    /// a piece of its own and every digit is too (its `Digits` step).
+    Spark,
 }
 
 enum Model {
@@ -143,6 +146,7 @@ impl Tokenizer {
                     "qwen2" | "deepseek-r1-qwen" => PreTokenizer::Llama3 { max_digits: 1 },
                     "deepseek-llm" => PreTokenizer::DeepSeekLlm,
                     "deepseek-v3" => PreTokenizer::DeepSeek3,
+                    "spark2_5" => PreTokenizer::Spark,
                     "smollm" => PreTokenizer::Gpt2 {
                         single_digits: true,
                     },
@@ -638,6 +642,16 @@ fn pre_tokenize(text: &str, pre: PreTokenizer) -> Vec<String> {
                 ],
             );
         }
+        PreTokenizer::Spark => {
+            return split_seq(
+                text,
+                &[
+                    |p, i| run(p, i, is_number).min(1),
+                    |p, i| run(p, i, ds3_cjk),
+                    spark_match,
+                ],
+            );
+        }
         _ => {}
     }
     let cs: Vec<char> = text.chars().collect();
@@ -647,7 +661,9 @@ fn pre_tokenize(text: &str, pre: PreTokenizer) -> Vec<String> {
         let len = match pre {
             PreTokenizer::Llama3 { max_digits } => llama3_match(&cs, i, max_digits),
             PreTokenizer::Gpt2 { single_digits } => gpt2_match(&cs, i, single_digits),
-            PreTokenizer::DeepSeekLlm | PreTokenizer::DeepSeek3 => unreachable!("split above"),
+            PreTokenizer::DeepSeekLlm | PreTokenizer::DeepSeek3 | PreTokenizer::Spark => {
+                unreachable!("split above")
+            }
         }
         .max(1);
         words.push(cs[i..i + len].iter().collect());
@@ -733,6 +749,37 @@ fn ds_punct(c: char) -> bool {
 /// `[一-龥ࠀ-一가-퟿]`, whose first two ranges meet.
 fn ds_cjk(c: char) -> bool {
     matches!(c, '\u{800}'..='\u{9fa5}' | '\u{ac00}'..='\u{d7ff}')
+}
+
+/// Spark's last split, DeepSeek V3's with single newlines:
+/// `[!-/:-@[-`{-~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+|[\r\n]|`
+/// `\s+(?!\S)|\s+`
+fn spark_match(p: &[char], i: usize) -> usize {
+    let c = p[i];
+    let alpha = |c: char| c.is_ascii_alphabetic();
+    if c.is_ascii_punctuation() && p.get(i + 1).is_some_and(|&d| alpha(d)) {
+        return 1 + run(p, i + 1, alpha);
+    }
+    let letter_or_mark = |c: char| matches!(category(c), 1 | 2);
+    let prefix = !is_newline(c) && !matches!(category(c), 1 | 3);
+    match run(p, i + 1, letter_or_mark) {
+        n if n > 0 && prefix => return 1 + n,
+        _ => {
+            let n = run(p, i, letter_or_mark);
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    let s = i + usize::from(c == ' ');
+    let punct = |c: char| category(c) == 3;
+    if s < p.len() && punct(p[s]) {
+        return s - i + run(p, s, punct);
+    }
+    if is_newline(c) {
+        return 1;
+    }
+    whitespace_len(p, i)
 }
 
 /// `[一-龥぀-ゟ゠-ヿ]`
@@ -955,9 +1002,10 @@ mod tests {
             ),
             ("deepseek-llm", PreTokenizer::DeepSeekLlm),
             ("deepseek-v3", PreTokenizer::DeepSeek3),
+            ("spark2_5", PreTokenizer::Spark),
         ] {
             let mut cases = cases.clone();
-            if name.starts_with("deepseek") {
+            if name.starts_with("deepseek") || name == "spark2_5" {
                 cases.extend(
                     v["deepseek_cases"]
                         .as_array()

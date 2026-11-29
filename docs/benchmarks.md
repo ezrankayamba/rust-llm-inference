@@ -4225,3 +4225,21 @@ was 81-83%), so it has no ratio here. Tests pass by default, with `RLI_CUDA_NO_M
 `RLI_CUDA_LEAN=0`. Logits: Llama-3.2-1B `--precise` 8.6e-6 from NumPy batched, 9.1e-6
 per-token, lean 0.220; Mistral-7B lean 0.170-0.192 over five runs; Qwen3-30B-A3B per-token
 against batched precise 1.05e-5, int8 0.638. Top-1 unchanged in all.
+
+## 2026-11-29: Spark-X2.6-4B on the CPU (Apple M4)
+
+First run of `spark2_5` (XHToken/Spark-X2.6-4B-GGUF, Q4_K_M: Q6_K fused QKV and FFN down,
+Q4_K gate and up, Q8_0 attention output and output head, BF16 embeddings and head gates; CPU
+only, the GPU backends refuse it). `bench --pp 256 --tg 64 --reps 3 --threads 4`, one after
+another with 20 s rests, tok/s:
+
+| model | pp256 | tg64 |
+|---|---|---|
+| Spark-X2.6-4B Q4_K_M | 60.8 ± 1.1 | 21.0 ± 0.1 |
+| Qwen3-4B Q4_K_M | 75.8 ± 2.4 | 25.9 ± 0.4 |
+| Qwen3-8B Q4_K_M | 36.2 ± 2.1 | 12.8 ± 0.5 |
+
+Logits with `--precise` against `scripts/ref_forward.py` (written from the model's
+`modeling_spark.py`): 4.2e-5 on a 12-token prompt, 9.7e-5 on 1013 tokens (past the 512-position
+window on 27 of 36 layers), batched and `--per-token` alike; the reference without the window
+was 15.3 off on the long prompt. Tokenizer 17/17 against HF, chat template 4/4 against its Jinja.

@@ -1,6 +1,7 @@
 """Write tiny random MoE GGUFs (Mixtral-style llama, Qwen2-MoE with a shared expert, the
 Mixtral-style one with NVFP4 weights and their tensor scales, and DeepSeek V2- and V3-style
-ones) using the reference `gguf` writer, for crates/models/tests/moe_reference.rs.
+ones), and a dense Spark one, using the reference `gguf` writer, for
+crates/models/tests/moe_reference.rs.
 
 usage: python scripts/make_tiny_moe.py <out_dir>    (needs `pip install gguf numpy`)
 """
@@ -174,8 +175,55 @@ def build_deepseek(path: Path, seed: int, v3: bool):
     w.close()
 
 
+def build_spark(path: Path, seed: int):
+    """Spark X2.5/X2.6: fused QKV, a BF16 gate per head, GELU FFN, and an 8-position window on
+    three of four layers, which rotate all head dims by one theta where the full layer rotates
+    a quarter of them by another."""
+    arch, layers, hd = "spark2_5", 4, 32
+    rng = np.random.default_rng(seed)
+    r = lambda *shape: (rng.standard_normal(shape) * 0.2).astype(np.float32)
+    w = GGUFWriter(str(path), arch)
+    w.add_block_count(layers)
+    w.add_context_length(256)
+    w.add_embedding_length(D)
+    w.add_feed_forward_length(FF)
+    w.add_head_count(HEADS)
+    w.add_head_count_kv(KV_HEADS)
+    w.add_key_length(hd)
+    w.add_value_length(hd)
+    w.add_layer_norm_rms_eps(1e-6)
+    w.add_rope_freq_base(500000.0)
+    w.add_rope_dimension_count(hd // 4)
+    w.add_float32(f"{arch}.rope.freq_base_swa", 10000.0)
+    w.add_uint32(f"{arch}.rope.dimension_count_swa", hd)
+    w.add_uint32(f"{arch}.attention.sliding_window", 8)
+    w.add_array(f"{arch}.attention.sliding_window_pattern", [True, True, False, True])
+    w.add_tokenizer_model("gpt2")
+    w.add_token_list(VOCAB)
+    w.add_token_merges(["h e"])
+    q8 = lambda name, a: w.add_tensor(name, quantize(a, Q.Q8_0), raw_dtype=Q.Q8_0)
+    w.add_tensor("token_embd.weight", r(len(VOCAB), D))
+    w.add_tensor("output_norm.weight", 1 + r(D))
+    q8("output.weight", r(len(VOCAB), D))
+    for i in range(layers):
+        p = f"blk.{i}."
+        w.add_tensor(p + "attn_norm.weight", 1 + r(D))
+        w.add_tensor(p + "ffn_norm.weight", 1 + r(D))
+        q8(p + "attn_qkv.weight", r((HEADS + 2 * KV_HEADS) * hd, D))
+        w.add_tensor(p + "attn_gate.weight", quantize(r(HEADS, D) * 5, Q.BF16), raw_dtype=Q.BF16)
+        q8(p + "attn_output.weight", r(D, HEADS * hd))
+        q8(p + "ffn_gate.weight", r(FF, D))
+        q8(p + "ffn_up.weight", r(FF, D))
+        q8(p + "ffn_down.weight", r(D, FF))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
 build("llama", out / "tiny_mixtral.gguf", 1)
 build("qwen2moe", out / "tiny_qwen2moe.gguf", 2)
 build("llama", out / "tiny_nvfp4.gguf", 3, nvfp4=True)
 build_deepseek(out / "tiny_deepseek_v2.gguf", 4, v3=False)
 build_deepseek(out / "tiny_deepseek_v3.gguf", 5, v3=True)
+build_spark(out / "tiny_spark.gguf", 6)

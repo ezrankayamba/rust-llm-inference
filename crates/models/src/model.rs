@@ -1,7 +1,7 @@
 //! Decoder-only transformer (Llama family, Qwen2/3, DeepSeek V2/V3, and their MoE variants)
 //! over a mapped GGUF.
 
-use crate::config::{Config, Gating};
+use crate::config::{Arch, Config, Gating};
 use rayon::prelude::*;
 use rli_core::half::f32_to_f16;
 use rli_core::ops::{self, Rope};
@@ -193,6 +193,8 @@ pub(crate) struct Layer {
     pub(crate) bv: Option<Vec<f32>>,
     pub(crate) q_norm: Option<Vec<f32>>,
     pub(crate) k_norm: Option<Vec<f32>>,
+    /// One row per head: each head's attention output times the sigmoid of its row · x (Spark).
+    pub(crate) gate: Option<Weight>,
     pub(crate) ffn_norm: Vec<f32>,
     pub(crate) ffn: Ffn,
     pub(crate) mla: Option<MlaLayer>,
@@ -568,16 +570,36 @@ impl Model {
                     (wq, kv_a, kv_a, Some(layer))
                 }
                 None => {
-                    let (wq, wk, wv) = (
-                        w("attn_q.weight")?,
-                        w("attn_k.weight")?,
-                        w("attn_v.weight")?,
-                    );
+                    let (wq, wk, wv) = match g.tensor(&p("attn_qkv.weight")) {
+                        // Fused (Spark): the query rows, then the keys', then the values'.
+                        Some(_) => {
+                            let qkv = w("attn_qkv.weight")?;
+                            check_shape(&p("attn_qkv"), &qkv, q_dim + 2 * kv_dim, n_embd)?;
+                            (
+                                qkv.rows_slice(0, q_dim),
+                                qkv.rows_slice(q_dim, kv_dim),
+                                qkv.rows_slice(q_dim + kv_dim, kv_dim),
+                            )
+                        }
+                        None => (
+                            w("attn_q.weight")?,
+                            w("attn_k.weight")?,
+                            w("attn_v.weight")?,
+                        ),
+                    };
                     check_shape(&p("attn_q"), &wq, q_dim, n_embd)?;
                     check_shape(&p("attn_k"), &wk, kv_dim, n_embd)?;
                     check_shape(&p("attn_v"), &wv, kv_dim, n_embd)?;
                     (wq, wk, wv, None)
                 }
+            };
+            let gate = match g.tensor(&p("attn_gate.weight")) {
+                Some(_) => {
+                    let gw = w("attn_gate.weight")?;
+                    check_shape(&p("attn_gate"), &gw, cfg.n_head, n_embd)?;
+                    Some(gw)
+                }
+                None => None,
             };
             layers.push(Layer {
                 attn_norm: vector(g, &p("attn_norm.weight"), n_embd)?,
@@ -590,6 +612,7 @@ impl Model {
                 bv: opt_vector(g, &p("attn_v.bias"), kv_dim)?,
                 q_norm: opt_vector(g, &p("attn_q_norm.weight"), cfg.head_dim)?,
                 k_norm: opt_vector(g, &p("attn_k_norm.weight"), cfg.head_dim)?,
+                gate,
                 ffn_norm: vector(g, &p("ffn_norm.weight"), n_embd)?,
                 ffn,
                 mla,
@@ -756,7 +779,7 @@ impl Model {
         apply_scale(w, ys);
     }
 
-    /// SwiGLU FFN of `n` rows of `x` into `out`.
+    /// SwiGLU FFN (GeGLU for Spark) of `n` rows of `x` into `out`.
     fn ffn(&self, e: &Expert, x: &[f32], out: &mut [f32], n: usize) {
         let mut gate = vec![0.0; n * e.gate.rows];
         let mut up = vec![0.0; n * e.up.rows];
@@ -764,9 +787,13 @@ impl Model {
         self.matmul(&e.up, x, &mut up, n);
         // An `exp` per value: left on one thread it was 4% of a prompt's single-threaded time,
         // which is 15% of it on four.
+        let act = match self.cfg.arch {
+            Arch::Spark2_5 => ops::geglu,
+            _ => ops::swiglu,
+        };
         gate.par_chunks_mut(SWIGLU_CHUNK)
             .zip(up.par_chunks(SWIGLU_CHUNK))
-            .for_each(|(g, u)| ops::swiglu(g, u));
+            .for_each(|(g, u)| act(g, u));
         self.matmul(&e.down, &gate, out, n);
     }
 
@@ -896,13 +923,14 @@ impl Model {
         let (hd, kv_dim, q_dim, n_embd) = (c.head_dim, c.kv_dim(), c.q_dim(), c.n_embd);
         let n = xs.len() / n_embd;
         let group = c.n_head / c.n_head_kv;
-        let rope = Rope {
+        let full_rope = Rope {
             head_dim: hd,
             rope_dim: c.rope_dim,
             theta: c.rope_theta,
             neox: c.arch.neox_rope(),
             freq_factors: self.rope_freqs.as_deref(),
         };
+        let mut gates = Vec::new();
         let mut xb = vec![0.0; n * n_embd];
         let mut q = vec![0.0; n * q_dim];
         let mut k = vec![0.0; n * kv_dim];
@@ -941,8 +969,24 @@ impl Model {
                 continue;
             }
             let (q, att) = (&mut q[..m * q_dim], &mut att[..m * q_dim]);
+            // A sliding layer's own rotation, and how many positions (itself included) a query sees.
+            let (rope, window) = match &c.swa {
+                Some(w) if w.layers[l] => (
+                    Rope {
+                        rope_dim: w.rope_dim,
+                        theta: w.theta,
+                        ..full_rope
+                    },
+                    w.window,
+                ),
+                _ => (full_rope, usize::MAX),
+            };
             if m > 0 {
                 self.matmul(&layer.wq, &xb[lo * n_embd..], q, m);
+                if let Some(gw) = &layer.gate {
+                    gates.resize(m * c.n_head, 0.0);
+                    self.matmul(gw, &xb[lo * n_embd..], &mut gates, m);
+                }
             }
             self.matmul(&layer.wk, &xb, &mut k, n);
             self.matmul(&layer.wv, &xb, &mut v, n);
@@ -975,20 +1019,27 @@ impl Model {
                 break;
             }
 
-            // Causal attention, parallel over (token, head): token i sees positions 0..=pos + i.
+            // Causal attention, parallel over (token, head): token i sees positions 0..=pos + i,
+            // or the last `window` of them.
             let (kc, vc) = (&sess.k[l], &sess.v[l]);
+            let gates = layer.gate.map(|_| &gates[..]);
             att.par_chunks_mut(hd)
                 .zip(q.par_chunks(hd))
                 .enumerate()
                 .for_each_init(Vec::new, |scores, (j, (out, qh))| {
                     let (i, h) = (lo + j / c.n_head, j % c.n_head);
                     let n_pos = pos + i + 1;
-                    let off = (h / group) * hd;
-                    scores.resize(n_pos, 0.0);
+                    let first = n_pos.saturating_sub(window);
+                    let off = first * kv_dim + (h / group) * hd;
+                    scores.resize(n_pos - first, 0.0);
                     kc.dots(off, kv_dim, qh, scores);
                     scores.iter_mut().for_each(|s| *s *= scale);
                     ops::softmax(scores);
                     vc.weighted_sum(off, kv_dim, scores, out);
+                    if let Some(g) = gates {
+                        let g = 1.0 / (1.0 + (-g[j]).exp());
+                        out.iter_mut().for_each(|o| *o *= g);
+                    }
                 });
             let xs = &mut xs[lo * n_embd..];
             self.matmul(&layer.wo, att, tmp, m);
