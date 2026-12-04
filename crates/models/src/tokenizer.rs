@@ -27,6 +27,9 @@ enum PreTokenizer {
     /// Spark's: DeepSeek V3's, except that punctuation takes no newlines after it, a newline is
     /// a piece of its own and every digit is too (its `Digits` step).
     Spark,
+    /// Qwen3.5's and Qwen4's: Qwen2's, with marks (`\p{M}`) in a run of letters and not in one
+    /// of punctuation.
+    Qwen35,
 }
 
 enum Model {
@@ -39,6 +42,9 @@ enum Model {
         /// Token id of each byte's GPT-2 unicode symbol (every byte-level vocab has all 256).
         byte_ids: Vec<Option<u32>>,
         char_byte: HashMap<char, u8>,
+        /// A pre-token that is a token is that token, merges or not (HF's `ignore_merges`,
+        /// tiktoken's way): Qwen4.
+        whole_words: bool,
     },
 }
 
@@ -135,11 +141,11 @@ impl Tokenizer {
                 add_space_prefix: opt_bool("tokenizer.ggml.add_space_prefix").unwrap_or(true),
             },
             "gpt2" => {
-                let pre = match g
+                let pre_name = g
                     .get("tokenizer.ggml.pre")
                     .and_then(Value::as_str)
-                    .unwrap_or("default")
-                {
+                    .unwrap_or("default");
+                let pre = match pre_name {
                     "llama3" | "llama-bpe" | "smaug-bpe" | "dbrx" | "falcon3" => {
                         PreTokenizer::Llama3 { max_digits: 3 }
                     }
@@ -147,6 +153,7 @@ impl Tokenizer {
                     "deepseek-llm" => PreTokenizer::DeepSeekLlm,
                     "deepseek-v3" => PreTokenizer::DeepSeek3,
                     "spark2_5" => PreTokenizer::Spark,
+                    "qwen35" | "qwen4" => PreTokenizer::Qwen35,
                     "smollm" => PreTokenizer::Gpt2 {
                         single_digits: true,
                     },
@@ -182,6 +189,7 @@ impl Tokenizer {
                     merges,
                     byte_ids,
                     char_byte,
+                    whole_words: pre_name == "qwen4",
                 }
             }
             other => {
@@ -360,9 +368,18 @@ impl Tokenizer {
                 pre,
                 merges,
                 byte_ids,
+                whole_words,
                 ..
             } => {
+                let byte_char = bytes_to_unicode();
                 for word in pre_tokenize(text, *pre) {
+                    if *whole_words {
+                        let w: String = word.bytes().map(|b| byte_char[b as usize]).collect();
+                        if let Some(&id) = self.token_id.get(&w) {
+                            out.push(id);
+                            continue;
+                        }
+                    }
                     let mut syms: Vec<u32> = Vec::with_capacity(word.len());
                     for &b in word.as_bytes() {
                         if let Some(id) = byte_ids[b as usize] {
@@ -659,7 +676,8 @@ fn pre_tokenize(text: &str, pre: PreTokenizer) -> Vec<String> {
     let mut i = 0;
     while i < cs.len() {
         let len = match pre {
-            PreTokenizer::Llama3 { max_digits } => llama3_match(&cs, i, max_digits),
+            PreTokenizer::Llama3 { max_digits } => llama3_match(&cs, i, max_digits, false),
+            PreTokenizer::Qwen35 => llama3_match(&cs, i, 1, true),
             PreTokenizer::Gpt2 { single_digits } => gpt2_match(&cs, i, single_digits),
             PreTokenizer::DeepSeekLlm | PreTokenizer::DeepSeek3 | PreTokenizer::Spark => {
                 unreachable!("split above")
@@ -831,26 +849,38 @@ fn ds3_match(p: &[char], i: usize) -> usize {
     whitespace_len(p, i)
 }
 
-fn llama3_match(cs: &[char], i: usize, max_digits: usize) -> usize {
+/// Llama 3's pattern; with `marks`, Qwen3.5's, where the letters are `\p{L}` by category
+/// and a run of them takes marks too: `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+` and
+/// ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`.
+fn llama3_match(cs: &[char], i: usize, max_digits: usize, marks: bool) -> usize {
     let n = cs.len();
     let c = cs[i];
     let k = contraction_len(cs, i, true);
     if k > 0 {
         return k;
     }
+    let is_letter = |c: char| {
+        if marks {
+            category(c) == 1
+        } else {
+            is_letter(c)
+        }
+    };
+    let is_mark = |c: char| marks && category(c) == 2;
+    let in_word = |c: char| is_letter(c) || is_mark(c);
     // [^\r\n\p{L}\p{N}]?\p{L}+
     let start = if !is_newline(c)
         && !is_letter(c)
         && !is_number(c)
-        && cs.get(i + 1).is_some_and(|&d| is_letter(d))
+        && cs.get(i + 1).is_some_and(|&d| in_word(d))
     {
         i + 1
     } else {
         i
     };
-    if is_letter(cs[start]) {
+    if in_word(cs[start]) {
         let mut j = start;
-        while j < n && is_letter(cs[j]) {
+        while j < n && in_word(cs[j]) {
             j += 1;
         }
         return j - i;
@@ -865,7 +895,7 @@ fn llama3_match(cs: &[char], i: usize, max_digits: usize) -> usize {
     }
     // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
     let s = if c == ' ' { i + 1 } else { i };
-    let punct = |d: char| !d.is_whitespace() && !is_letter(d) && !is_number(d);
+    let punct = |d: char| !d.is_whitespace() && !in_word(d) && !is_number(d);
     if s < n && punct(cs[s]) {
         let mut j = s;
         while j < n && punct(cs[j]) {
@@ -1003,11 +1033,17 @@ mod tests {
             ("deepseek-llm", PreTokenizer::DeepSeekLlm),
             ("deepseek-v3", PreTokenizer::DeepSeek3),
             ("spark2_5", PreTokenizer::Spark),
+            ("qwen35", PreTokenizer::Qwen35),
         ] {
             let mut cases = cases.clone();
-            if name.starts_with("deepseek") || name == "spark2_5" {
+            let extra: &[&str] = match name {
+                "qwen35" => &["deepseek_cases", "qwen35_cases"],
+                n if n.starts_with("deepseek") || n == "spark2_5" => &["deepseek_cases"],
+                _ => &[],
+            };
+            for key in extra {
                 cases.extend(
-                    v["deepseek_cases"]
+                    v[key]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -1026,6 +1062,36 @@ mod tests {
                 assert_eq!(split(case, pre), want, "{name} on {case:?}");
             }
         }
+    }
+
+    #[test]
+    fn qwen4_takes_a_pre_token_in_the_vocab_whole() {
+        // `abc` is a token that no merge reaches: only `ignore_merges` (pre `qwen4`) finds it.
+        let encode = |pre: &str| {
+            let mut tokens: Vec<Value> = bytes_to_unicode()
+                .iter()
+                .map(|c| Value::String(c.to_string()))
+                .collect();
+            tokens.extend(["ab", "abc"].map(|t| Value::String(t.into())));
+            let mut w = rli_gguf::writer::Writer::new();
+            w.kv("tokenizer.ggml.model", Value::String("gpt2".into()))
+                .kv("tokenizer.ggml.pre", Value::String(pre.into()))
+                .kv("tokenizer.ggml.tokens", Value::Array(tokens))
+                .kv(
+                    "tokenizer.ggml.merges",
+                    Value::Array(vec![Value::String("a b".into())]),
+                );
+            let path =
+                std::env::temp_dir().join(format!("rli-tok-{pre}-{}.gguf", std::process::id()));
+            w.write(&path).unwrap();
+            let g = Gguf::open(&path);
+            std::fs::remove_file(&path).unwrap();
+            Tokenizer::from_gguf(&g.unwrap())
+                .unwrap()
+                .encode("abc", false, false)
+        };
+        assert_eq!(encode("qwen4"), [257]);
+        assert_eq!(encode("qwen2"), [256, b'c' as u32]);
     }
 
     #[test]
