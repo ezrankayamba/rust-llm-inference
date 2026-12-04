@@ -10,6 +10,8 @@ use rli_gguf::{Error, Gguf, Result};
 use std::any::Any;
 use std::collections::HashMap;
 
+mod qwen4;
+
 /// Prompt tokens per CPU pass. The x86 block kernels decode each group of weight rows once per
 /// pass, which cost about as much as multiplying them by 64 tokens: 128 made prompts 21-24% faster
 /// than 64 there (no change on NEON), and 256 gained 2-6% on one model and lost as much on another.
@@ -226,6 +228,8 @@ pub struct Model {
     /// Weights made at load, addressed by [`Weight::offset`] past the end of the file: f32
     /// transposes of older DeepSeek files' `attn_kv_b` key halves (`MlaLayer::k_b`).
     pub(crate) owned: Vec<u8>,
+    /// Qwen4's layers, which `layers` leaves empty.
+    qwen4: Option<Box<qwen4::Weights>>,
 }
 
 /// One layer's cached keys or values for the CPU layers: f16 (half the memory), or f32 when the
@@ -306,6 +310,8 @@ pub struct Session {
     accel: Option<Box<dyn Any + Send>>,
     /// The draft model's session, when generation speculates with one (`Engine::new_session`).
     pub draft: Option<Box<Session>>,
+    /// Qwen4's recurrent state, and its indexer keys.
+    rec: Option<Box<qwen4::State>>,
 }
 
 impl Session {
@@ -318,17 +324,29 @@ impl Session {
     }
 
     /// Drops cached positions `>= n`. (Accelerator caches are indexed by position, so stale
-    /// entries are simply overwritten.)
+    /// entries are simply overwritten.) A recurrent state (Qwen4) that has taken in more goes
+    /// back to its last checkpoint at or before `n`, and the tokens after that run again on the
+    /// next forward pass.
     pub fn truncate(&mut self, n: usize, kv_dim: usize) {
         self.tokens.truncate(n);
+        let kept = match &mut self.rec {
+            Some(r) => r.rewind(n),
+            None => n,
+        };
         for c in self.k.iter_mut().chain(self.v.iter_mut()) {
-            c.truncate(n * kv_dim);
+            c.truncate(kept * kv_dim);
         }
     }
 
-    /// Bytes held by the CPU layers' KV cache.
+    /// Bytes held by the CPU layers' KV cache (and a recurrent state and its checkpoints).
     pub fn kv_bytes(&self) -> usize {
-        self.k.iter().chain(&self.v).map(KvCache::bytes).sum()
+        let rec = self.rec.as_ref().map_or(0, |r| r.bytes());
+        self.k
+            .iter()
+            .chain(&self.v)
+            .map(KvCache::bytes)
+            .sum::<usize>()
+            + rec
     }
 }
 
@@ -464,6 +482,72 @@ fn split_experts(
         .collect())
 }
 
+/// A layer's MoE FFN: its router, its experts (stacked or one tensor each), and the shared
+/// experts it has, gated (Qwen) or not (DeepSeek), each checked against the config.
+fn moe_ffn(g: &Gguf, p: &dyn Fn(&str) -> String, cfg: &Config) -> Result<Ffn> {
+    let n_embd = cfg.n_embd;
+    let w = |s: &str| weight(g, &p(s));
+    let experts = if g.tensor(&p("ffn_gate_exps.weight")).is_some() {
+        let s = |n: &str| stacked(g, &p(n), cfg.n_expert);
+        split_experts(
+            s("ffn_gate_exps.weight")?,
+            s("ffn_up_exps.weight")?,
+            s("ffn_down_exps.weight")?,
+            cfg.n_expert,
+        )?
+    } else {
+        // Older Mixtral conversions store one tensor per expert.
+        (0..cfg.n_expert)
+            .map(|e| {
+                Ok(Expert {
+                    gate: w(&format!("ffn_gate.{e}.weight"))?,
+                    up: w(&format!("ffn_up.{e}.weight"))?,
+                    down: w(&format!("ffn_down.{e}.weight"))?,
+                })
+            })
+            .collect::<Result<_>>()?
+    };
+    let experts: Vec<Expert> = experts;
+    for e in &experts {
+        check_expert(&p("expert"), e, cfg.n_ff, n_embd)?;
+    }
+    let shared = match g.tensor(&p("ffn_gate_inp_shexp.weight")) {
+        Some(_) => Some((
+            w("ffn_gate_inp_shexp.weight")?,
+            Expert {
+                gate: w("ffn_gate_shexp.weight")?,
+                up: w("ffn_up_shexp.weight")?,
+                down: w("ffn_down_shexp.weight")?,
+            },
+        )),
+        None => None,
+    };
+    if let Some((gate_inp, e)) = &shared {
+        check_shape(&p("shared gate input"), gate_inp, 1, n_embd)?;
+        check_expert(&p("shared expert"), e, e.gate.rows, n_embd)?;
+    }
+    let ungated = match (&shared, g.tensor(&p("ffn_gate_shexp.weight"))) {
+        (None, Some(_)) => Some(Box::new(Expert {
+            gate: w("ffn_gate_shexp.weight")?,
+            up: w("ffn_up_shexp.weight")?,
+            down: w("ffn_down_shexp.weight")?,
+        })),
+        _ => None,
+    };
+    if let Some(e) = &ungated {
+        check_expert(&p("shared experts"), e, e.gate.rows, n_embd)?;
+    }
+    let router = w("ffn_gate_inp.weight")?;
+    check_shape(&p("router"), &router, cfg.n_expert, n_embd)?;
+    Ok(Ffn::Moe {
+        router,
+        experts,
+        shared,
+        ungated,
+        bias: opt_vector(g, &p("exp_probs_b.bias"), cfg.n_expert)?,
+    })
+}
+
 impl Model {
     pub fn load(gguf: Gguf) -> Result<Self> {
         let cfg = Config::from_gguf(&gguf)?;
@@ -471,69 +555,17 @@ impl Model {
         let (n_embd, q_dim, kv_dim) = (cfg.n_embd, cfg.q_dim(), cfg.kv_dim());
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut owned = Vec::new();
-        for i in 0..cfg.n_layer {
+        // Qwen4's layers are its own (`qwen4::Weights`).
+        let qwen4 = match cfg.arch {
+            Arch::Qwen4 => Some(Box::new(qwen4::load(g, &cfg)?)),
+            _ => None,
+        };
+        let n_layer = if qwen4.is_some() { 0 } else { cfg.n_layer };
+        for i in 0..n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
             let w = |s: &str| weight(g, &p(s));
             let ffn = if cfg.n_expert > 0 && i >= cfg.n_dense_lead {
-                let experts = if g.tensor(&p("ffn_gate_exps.weight")).is_some() {
-                    let s = |n: &str| stacked(g, &p(n), cfg.n_expert);
-                    split_experts(
-                        s("ffn_gate_exps.weight")?,
-                        s("ffn_up_exps.weight")?,
-                        s("ffn_down_exps.weight")?,
-                        cfg.n_expert,
-                    )?
-                } else {
-                    // Older Mixtral conversions store one tensor per expert.
-                    (0..cfg.n_expert)
-                        .map(|e| {
-                            Ok(Expert {
-                                gate: w(&format!("ffn_gate.{e}.weight"))?,
-                                up: w(&format!("ffn_up.{e}.weight"))?,
-                                down: w(&format!("ffn_down.{e}.weight"))?,
-                            })
-                        })
-                        .collect::<Result<_>>()?
-                };
-                let experts: Vec<Expert> = experts;
-                for e in &experts {
-                    check_expert(&p("expert"), e, cfg.n_ff, n_embd)?;
-                }
-                let shared = match g.tensor(&p("ffn_gate_inp_shexp.weight")) {
-                    Some(_) => Some((
-                        w("ffn_gate_inp_shexp.weight")?,
-                        Expert {
-                            gate: w("ffn_gate_shexp.weight")?,
-                            up: w("ffn_up_shexp.weight")?,
-                            down: w("ffn_down_shexp.weight")?,
-                        },
-                    )),
-                    None => None,
-                };
-                if let Some((gate_inp, e)) = &shared {
-                    check_shape(&p("shared gate input"), gate_inp, 1, n_embd)?;
-                    check_expert(&p("shared expert"), e, e.gate.rows, n_embd)?;
-                }
-                let ungated = match (&shared, g.tensor(&p("ffn_gate_shexp.weight"))) {
-                    (None, Some(_)) => Some(Box::new(Expert {
-                        gate: w("ffn_gate_shexp.weight")?,
-                        up: w("ffn_up_shexp.weight")?,
-                        down: w("ffn_down_shexp.weight")?,
-                    })),
-                    _ => None,
-                };
-                if let Some(e) = &ungated {
-                    check_expert(&p("shared experts"), e, e.gate.rows, n_embd)?;
-                }
-                let router = w("ffn_gate_inp.weight")?;
-                check_shape(&p("router"), &router, cfg.n_expert, n_embd)?;
-                Ffn::Moe {
-                    router,
-                    experts,
-                    shared,
-                    ungated,
-                    bias: opt_vector(g, &p("exp_probs_b.bias"), cfg.n_expert)?,
-                }
+                moe_ffn(g, &p, &cfg)?
             } else {
                 let e = Expert {
                     gate: w("ffn_gate.weight")?,
@@ -626,7 +658,11 @@ impl Model {
         };
         check_shape("token_embd", &embd, embd.rows, n_embd)?;
         check_shape("output", &output, embd.rows, n_embd)?;
-        let output_norm = vector(g, "output_norm.weight", n_embd)?;
+        // Qwen4 has none: its output head mixes the streams instead.
+        let output_norm = match qwen4 {
+            Some(_) => Vec::new(),
+            None => vector(g, "output_norm.weight", n_embd)?,
+        };
         let mut rope_freqs = opt_vector(g, "rope_freqs.weight", cfg.rope_dim / 2)?;
         if let Some(y) = &cfg.yarn {
             // A frequency factor divides the frequency.
@@ -654,6 +690,7 @@ impl Model {
             fp4_acts: false,
             packed: HashMap::new(),
             owned,
+            qwen4,
         })
     }
 
@@ -687,6 +724,10 @@ impl Model {
             max_ctx,
             accel: None,
             draft: None,
+            rec: self
+                .qwen4
+                .as_ref()
+                .map(|_| Box::new(qwen4::new_state(&self.cfg))),
         }
     }
 
@@ -857,6 +898,9 @@ impl Model {
         tokens: &[u32],
         rows: usize,
     ) -> Option<Vec<f32>> {
+        if self.qwen4.is_some() {
+            return self.qwen4_forward(sess, tokens, rows);
+        }
         let want_logits = rows > 0;
         let n_embd = self.cfg.n_embd;
         let pos = sess.len();

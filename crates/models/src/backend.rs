@@ -81,8 +81,12 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     if layers == 0 {
         return Ok(());
     }
-    // Sliding windows, per-layer rotations, head gates and GeGLU have no GPU kernels yet.
-    if model.cfg.arch == crate::config::Arch::Spark2_5 {
+    // Spark's sliding windows, per-layer rotations, head gates and GeGLU, and Qwen4's
+    // streams, DeltaNet and indexer have no GPU kernels yet.
+    if matches!(
+        model.cfg.arch,
+        crate::config::Arch::Spark2_5 | crate::config::Arch::Qwen4
+    ) {
         return Err(BackendError(format!(
             "{} has no GPU kernels yet",
             model.cfg.arch_name

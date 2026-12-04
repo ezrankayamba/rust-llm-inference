@@ -1,6 +1,6 @@
 //! Hyperparameters read from `{arch}.*` GGUF metadata.
 
-use rli_gguf::{Error, Gguf, Result};
+use rli_gguf::{Error, Gguf, Result, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
@@ -16,6 +16,10 @@ pub enum Arch {
     /// iFlytek's Spark X2.5/X2.6 (GGUF `spark2_5`): fused QKV, a sigmoid gate per head on the
     /// attention output, a GELU-gated FFN, and sliding-window layers (`Config::swa`).
     Spark2_5,
+    /// Qwen4 (GGUF `qwen4exp`): four residual streams mixed per block (hyper-connections),
+    /// gated DeltaNet layers between attention layers that read the key blocks an indexer
+    /// picks, an n-gram embedding added at some layers, and MoE (`Config::qwen4`).
+    Qwen4,
 }
 
 impl Arch {
@@ -28,6 +32,7 @@ impl Arch {
             "qwen3moe" => Arch::Qwen3Moe,
             "deepseek2" => Arch::Deepseek2,
             "spark2_5" => Arch::Spark2_5,
+            "qwen4exp" => Arch::Qwen4,
             other => return Err(Error::Format(format!("unsupported architecture {other:?}"))),
         })
     }
@@ -106,6 +111,51 @@ impl Yarn {
     }
 }
 
+/// Qwen4's shapes beyond a transformer's ([`Arch::Qwen4`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4 {
+    /// Residual streams, and the rank of the low-rank map that weights them.
+    pub hc: usize,
+    pub hc_rank: usize,
+    /// Gated DeltaNet: key (and value) head size, key heads, value heads, conv kernel.
+    pub dk: usize,
+    pub n_k: usize,
+    pub n_v: usize,
+    pub conv: usize,
+    /// Per layer, whether it is a DeltaNet layer, and an attention layer's key block size.
+    pub recurrent: Vec<bool>,
+    pub ratio: Vec<usize>,
+    /// The indexer's heads, their size, and how many key positions a query keeps.
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub top_k: usize,
+    pub ple: Option<Ple>,
+}
+
+/// Qwen4's n-gram embedding: each position's last 2..=`ngram` tokens hash to `per` rows each
+/// of a shared table of `dim`-wide rows, which a gate adds into the residual streams at
+/// `layers`, through a causal conv of `conv` taps `ngram` positions apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ple {
+    pub layers: Vec<usize>,
+    pub ngram: usize,
+    pub per: usize,
+    pub conv: usize,
+    pub dim: usize,
+    /// Ends an n-gram: it and the tokens before it read as itself.
+    pub eos: u32,
+    pub mult: Vec<u64>,
+    /// Per hash head, its first row in the table and its row count.
+    pub offsets: Vec<u64>,
+    pub sizes: Vec<u64>,
+}
+
+impl Ple {
+    pub fn heads(&self) -> usize {
+        (self.ngram - 1) * self.per
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub arch: Arch,
@@ -136,6 +186,7 @@ pub struct Config {
     pub mla: Option<Mla>,
     pub yarn: Option<Yarn>,
     pub swa: Option<Swa>,
+    pub qwen4: Option<Qwen4>,
 }
 
 impl Config {
@@ -151,9 +202,11 @@ impl Config {
             opt("attention.key_length").unwrap_or(n_embd.checked_div(n_head).unwrap_or(0));
         let n_expert = opt("expert_count").unwrap_or(0);
         let n_ff = match arch {
-            Arch::Qwen2Moe | Arch::Qwen3Moe | Arch::Deepseek2 => opt("expert_feed_forward_length")
-                .or_else(|| opt("feed_forward_length"))
-                .ok_or_else(|| Error::Missing(key("expert_feed_forward_length")))?,
+            Arch::Qwen2Moe | Arch::Qwen3Moe | Arch::Deepseek2 | Arch::Qwen4 => {
+                opt("expert_feed_forward_length")
+                    .or_else(|| opt("feed_forward_length"))
+                    .ok_or_else(|| Error::Missing(key("expert_feed_forward_length")))?
+            }
             _ => g.usize(&key("feed_forward_length"))?,
         };
         let deepseek = arch == Arch::Deepseek2;
@@ -204,8 +257,13 @@ impl Config {
             }
             None => None,
         };
+        let qwen4 = match arch {
+            Arch::Qwen4 => Some(qwen4_config(g, &arch_name)?),
+            _ => None,
+        };
         let cfg = Self {
             arch,
+            qwen4,
             n_embd,
             n_layer: g.usize(&key("block_count"))?,
             n_head,
@@ -344,6 +402,9 @@ impl Config {
                 w.rope_dim
             ));
         }
+        if let Some(q) = &self.qwen4 {
+            self.validate_qwen4(q)?;
+        }
         if let Some(y) = &self.yarn
             && !(y.factor.is_finite() && y.factor >= 1.0 && y.orig_ctx > 0 && y.log_mul.is_finite())
         {
@@ -372,6 +433,64 @@ impl Config {
         Ok(())
     }
 
+    fn validate_qwen4(&self, q: &Qwen4) -> Result<()> {
+        let bad = |why: String| Err(Error::Format(format!("{}: {why}", self.arch_name)));
+        let sizes = [
+            q.hc,
+            q.hc_rank,
+            q.dk,
+            q.n_k,
+            q.n_v,
+            q.conv,
+            q.idx_heads,
+            q.idx_dim,
+        ];
+        if sizes.iter().any(|&v| v == 0 || v > 1 << 16) {
+            return bad(format!("bad Qwen4 sizes {sizes:?}"));
+        }
+        // The state a session allocates per DeltaNet layer, which no tensor's size bounds.
+        if q.dk > 1024 || q.conv > 16 || q.n_v * q.dk * q.dk > 1 << 26 {
+            return bad(format!(
+                "DeltaNet state of {} heads of {}, conv {}",
+                q.n_v, q.dk, q.conv
+            ));
+        }
+        if !q.n_v.is_multiple_of(q.n_k)
+            || q.recurrent.len() != self.n_layer
+            || q.ratio.len() != self.n_layer
+            || !q.idx_dim.is_multiple_of(2)
+            || self.rope_dim > q.idx_dim
+            || self.n_embd.checked_mul(q.hc).is_none()
+        {
+            return bad("Qwen4 heads, layer lists or indexer don't fit".into());
+        }
+        if let Some(r) =
+            q.ratio.iter().zip(&q.recurrent).find_map(|(&r, &rec)| {
+                (!rec && (r == 0 || r > q.top_k || r > 1 << 16)).then_some(r)
+            })
+        {
+            return bad(format!("key blocks of {r} for {} kept keys", q.top_k));
+        }
+        if let Some(p) = &q.ple {
+            let ok = p.ngram >= 2
+                && p.ngram <= 16
+                && p.per > 0
+                && p.conv > 0
+                && p.conv <= 16
+                && p.dim > 0
+                && p.mult.len() >= p.ngram
+                && p.offsets.len() == p.heads()
+                && p.sizes.len() == p.heads()
+                && p.sizes.iter().all(|&s| s > 0)
+                && p.layers.iter().all(|&l| l < self.n_layer)
+                && p.heads().checked_mul(p.dim).is_some_and(|v| v <= 1 << 20);
+            if !ok {
+                return bad(format!("bad n-gram embedding {p:?}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn q_dim(&self) -> usize {
         self.n_head * self.head_dim
     }
@@ -395,4 +514,50 @@ impl Config {
         let m = self.yarn.map_or(1.0, |y| 1.0 + y.log_mul * y.factor.ln());
         m * m / (self.head_dim as f32).sqrt()
     }
+}
+
+fn qwen4_config(g: &Gguf, arch: &str) -> Result<Qwen4> {
+    let key = |k: &str| format!("{arch}.{k}");
+    let list = |k: &str| -> Result<Vec<u64>> {
+        g.get(&key(k))
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().map(Value::as_u64).collect())
+            .ok_or_else(|| Error::Format(format!("{arch}: bad or missing {k}")))
+    };
+    let usizes =
+        |k: &str| -> Result<Vec<usize>> { Ok(list(k)?.into_iter().map(|v| v as usize).collect()) };
+    let recurrent = g
+        .get(&key("attention.recurrent_layers"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(Value::as_bool).collect())
+        .ok_or_else(|| Error::Format(format!("{arch}: bad attention.recurrent_layers")))?;
+    let ple = match g.get(&key("ple.layers")) {
+        Some(_) => Some(Ple {
+            layers: usizes("ple.layers")?,
+            ngram: g.usize(&key("ple.ngram_size"))?,
+            per: g.usize(&key("ple.heads_per_ngram"))?,
+            conv: g.usize(&key("ple.conv_kernel"))?,
+            dim: g.usize(&key("embedding_length_per_layer_input"))?,
+            eos: u32::try_from(g.usize(&key("ple.eos_token_id"))?)
+                .map_err(|_| Error::Format(format!("{arch}: bad ple.eos_token_id")))?,
+            mult: list("ple.layer_multipliers")?,
+            offsets: list("ple.head_offsets")?,
+            sizes: list("ple.head_vocab_sizes")?,
+        }),
+        None => None,
+    };
+    Ok(Qwen4 {
+        hc: g.usize(&key("hyper_connection.count"))?,
+        hc_rank: g.usize(&key("hyper_connection.low_rank"))?,
+        dk: g.usize(&key("ssm.state_size"))?,
+        n_k: g.usize(&key("ssm.group_count"))?,
+        n_v: g.usize(&key("ssm.time_step_rank"))?,
+        conv: g.usize(&key("ssm.conv_kernel"))?,
+        recurrent,
+        ratio: usizes("attention.compress_ratios")?,
+        idx_heads: g.usize(&key("attention.indexer.head_count"))?,
+        idx_dim: g.usize(&key("attention.indexer.key_length"))?,
+        top_k: g.usize(&key("attention.indexer.top_k"))?,
+        ple,
+    })
 }

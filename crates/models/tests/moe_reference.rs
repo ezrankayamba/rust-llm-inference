@@ -5,7 +5,9 @@
 //! its MoE: V2 as files converted before llama.cpp split `attn_kv_b`, with softmax routing; V3
 //! with low-rank queries, split `attn_k_b` / `attn_v_b`, and sigmoid routing with a bias within
 //! expert groups. `tiny_spark` is dense: Spark's fused QKV, head gates, GELU FFN and an
-//! 8-position window that the 24-token prompt runs past.
+//! 8-position window that the 24-token prompt runs past. `tiny_qwen4` has Qwen4's four residual
+//! streams, three DeltaNet layers, an n-gram embedding and an attention layer whose indexer keeps
+//! two key blocks of four, fewer than the prompt has.
 
 use rli_models::Engine;
 
@@ -38,7 +40,11 @@ fn check_pass(name: &str, gpu_layers: usize, batched: bool) {
             logits = engine.model.forward(&mut sess, t, i + 1 == tokens.len());
         }
     }
-    let got = logits.expect("non-empty prompt");
+    assert_matches_reference(name, &logits.expect("non-empty prompt"));
+}
+
+fn assert_matches_reference(name: &str, got: &[f32]) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     let want: Vec<f32> = std::fs::read(format!("{dir}/{name}.ref.f32"))
         .expect("reference logits")
         .as_chunks::<4>()
@@ -86,6 +92,38 @@ fn deepseek_v3_matches_reference_logits() {
 fn spark_matches_reference_logits() {
     check("tiny_spark");
     check_pass("tiny_spark", 0, true);
+}
+
+#[test]
+fn qwen4_matches_reference_logits() {
+    check("tiny_qwen4");
+    check_pass("tiny_qwen4", 0, true);
+}
+
+/// A session truncated below what its recurrent state has taken in goes back to a checkpoint
+/// (one is taken after each pass of several tokens) or to the start, and runs the tokens after
+/// it again on the next pass.
+#[test]
+fn qwen4_session_rewinds_its_recurrent_state() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let mut engine = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture model");
+    engine.model.precise = true;
+    let tokens = engine
+        .tokenizer
+        .encode(PROMPT, engine.tokenizer.add_bos, true);
+    let kv_dim = engine.model.cfg.kv_dim();
+    // Back to the checkpoint at 12 (replaying 12..15), and back past every checkpoint.
+    for cut in [15, 5] {
+        let mut sess = engine.new_session(256);
+        engine.model.forward_batch(&mut sess, &tokens[..12], false);
+        for &t in &tokens[12..20] {
+            engine.model.forward(&mut sess, t, false);
+        }
+        sess.truncate(cut, kv_dim);
+        assert_eq!(sess.len(), cut);
+        let logits = engine.model.forward_batch(&mut sess, &tokens[cut..], true);
+        assert_matches_reference("tiny_qwen4", &logits.expect("logits"));
+    }
 }
 
 /// Full and partial (1 of 2 layers) GPU offload must reproduce the same logits. With the `cuda`

@@ -16,7 +16,7 @@ tensors, kernels, the GGUF loader, and model graphs are all implemented here.
 | Backends | CPU SIMD (baseline, always built) → Apple Metal → CUDA |
 | Weight format | GGUF only, memory-mapped |
 | Quantization | F16/BF16 (reference path), Q4_0/Q8_0, then K-quants (Q4_K, Q5_K, Q6_K); Q4_1/Q5_0/Q5_1 also load (Q4_K_M files contain Q5_0); NVFP4 (ModelOpt checkpoints: a UE4M3 scale per 16 E2M1 weights and a per-tensor `.scale` that multiplies `W x`, applied by the CPU after the matvec and by the GPU kernels through `Gpu::set_scale`; NVFP4 experts are routed on the CPU; their BF16 `lm_head` has GPU matvec and f32 matmul kernels; on CUDA, int8 activations unless `--fp4-acts`) |
-| Models | Llama family (Llama 2/3, Mistral, Qwen dense), then MoE (Mixtral, Qwen-MoE, DeepSeek V2/V3: CPU, Metal and CUDA); Spark X2.5/X2.6 (`spark2_5`: CPU only, the GPU backends refuse it) |
+| Models | Llama family (Llama 2/3, Mistral, Qwen dense), then MoE (Mixtral, Qwen-MoE, DeepSeek V2/V3: CPU, Metal and CUDA); Spark X2.5/X2.6 (`spark2_5`: CPU only, the GPU backends refuse it); Qwen4 (`qwen4exp`, split GGUF files: CPU only, likewise) |
 | Interfaces | CLI and an OpenAI-compatible HTTP server (`/v1/chat/completions`, SSE streaming) |
 | Layout | Cargo workspace; GPU backends behind cargo features |
 | Toolchain | Latest stable Rust, pinned in `rust-toolchain.toml`; SIMD via `std::arch` intrinsics |
@@ -49,7 +49,8 @@ Workspace crates (dependencies flow downward only):
 - **rli-models** (`crates/models`): `config.rs` (`Arch`: Llama, Qwen2, Qwen3, Qwen2Moe, Qwen3Moe,
   Deepseek2 with `Mla`, `Yarn`, `Gating` and expert groups; Spark2_5 with `Swa`: sliding-window
   layers with their own rotation, a fused QKV read as three row ranges, a sigmoid gate per head
-  on the attention output, GeGLU),
+  on the attention output, GeGLU; Qwen4 with `Qwen4`: four residual streams mixed per block,
+  gated DeltaNet layers, attention over the key blocks an indexer picks, an n-gram embedding),
   `model.rs` (decoder forward, KV `Session`, MoE routing, the `Accelerator` trait), `tokenizer.rs`
   (SPM and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
   sequences, `split_seq`, V3's over Unicode classes generated into `unicode_classes.rs` by
@@ -62,7 +63,10 @@ Workspace crates (dependencies flow downward only):
   one pass; at temperature 0 the guesses the model would have picked stand, above it each stands
   with probability min(1, p/q) and a rejection is redrawn from max(0, p - q) (`Sampler::verify`),
   which keeps the model's distribution; the draft samples from its own seed stream). `metal.rs` / `cuda.rs` implement `Accelerator`, and
-  `backend::attach` picks the one compiled in.
+  `backend::attach` picks the one compiled in. `model/qwen4.rs` is Qwen4's
+  CPU forward; its recurrent state can't be truncated, so `Session::truncate` goes back to a
+  checkpoint of it (taken after each pass of several tokens and every 512 tokens; the last 4 kept)
+  and the tokens after it run again on the next pass.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
   std-only HTTP (one thread per connection, `Connection: close`) with one shared session behind a
   mutex held only during generation. A client disconnect or a 30 s write stall cancels generation;
