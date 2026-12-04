@@ -1147,9 +1147,10 @@ inline float tg_reduce_max(float v, threadgroup float* red, uint lane, uint sg, 
     return r;
 }
 
-struct NormParams { uint n; float eps; uint stride; };
+struct NormParams { uint n; float eps; uint stride; uint period; };
 
 // One threadgroup per row of `n`, rows `stride` apart in `x` and `out`; `out` may alias `x`.
+// Row r takes weight row r % period (Qwen4's residual streams each have their own).
 kernel void rmsnorm(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
                     device const float* w [[buffer(2)]], constant NormParams& p [[buffer(3)]],
                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
@@ -1162,7 +1163,8 @@ kernel void rmsnorm(device const float* x [[buffer(0)]], device float* out [[buf
     for (uint i = tid; i < p.n; i += tgs) s += xr[i] * xr[i];
     s = tg_reduce_sum(s, red, lane, sg, (tgs + 31) / 32);
     float scale = 1.0f / sqrt(s / float(p.n) + p.eps);
-    for (uint i = tid; i < p.n; i += tgs) o[i] = xr[i] * scale * w[i];
+    device const float* wr = w + (row % p.period) * p.n;
+    for (uint i = tid; i < p.n; i += tgs) o[i] = xr[i] * scale * wr[i];
 }
 
 struct EltParams { uint n; float alpha; uint m; };
@@ -1832,3 +1834,150 @@ ATTENTION_BATCH_STAGED(attention_batch_staged_32, 32)
 ATTENTION_BATCH_STAGED(attention_batch_staged_64, 64)
 ATTENTION_BATCH_STAGED(attention_batch_staged_96, 96)
 ATTENTION_BATCH_STAGED(attention_batch_staged_128, 128)
+
+// ---- Qwen4: residual streams (hyper-connections), gated DeltaNet, the n-gram embedding ----
+
+struct HcParams { uint n; uint d; uint hc; uint rank; uint stride; float inv; };
+
+// act[t][r] = silu(lo[t][r] inv) for the rank values of rows `stride` apart: the low-rank part
+// of a hyper-connection's map down (its last hc values per row are the streams' weights).
+kernel void hc_silu(device const float* lo [[buffer(0)]], device float* act [[buffer(1)]],
+                    constant HcParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.rank) return;
+    float v = lo[ulong(i / p.rank) * p.stride + i % p.rank] * p.inv;
+    act[i] = v / (1.0f + exp(-v));
+}
+
+// The streams mixed into one input: h[t][j] = inv sum_s xn[t][s][j] sigmoid(g[t][s][j]). Also
+// zeroes zero[t][j], the block's output row, which the MoE adds into.
+kernel void hc_merge(device const float* xn [[buffer(0)]], device const float* g [[buffer(1)]],
+                     device float* h [[buffer(2)]], device float* zero [[buffer(3)]],
+                     constant HcParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.d) return;
+    ulong base = ulong(i / p.d) * p.hc * p.d + i % p.d;
+    float s = 0;
+    for (uint k = 0; k < p.hc; k++) {
+        float gv = g[base + k * p.d];
+        s += xn[base + k * p.d] / (1.0f + exp(-gv));
+    }
+    h[i] = s * p.inv;
+    zero[i] = 0.0f;
+}
+
+// The block's output into each stream by its weight: x[t][s][j] += 2 sigmoid(lo[t][rank + s]
+// inv) out[t][j].
+kernel void hc_combine(device float* x [[buffer(0)]], device const float* out [[buffer(1)]],
+                       device const float* lo [[buffer(2)]], constant HcParams& p [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.hc * p.d) return;
+    uint r = i / p.d, s = r % p.hc, t = r / p.hc;
+    float w = lo[ulong(t) * p.stride + p.rank + s] * p.inv;
+    x[i] += 2.0f / (1.0f + exp(-w)) * out[ulong(t) * p.d + i % p.d];
+}
+
+struct ConvParams { uint n; uint ch; uint taps; uint dil; uint in_stride; };
+
+// Depthwise causal conv and silu over n tokens, a thread per channel taking them in order:
+// out[t][c] = silu(sum_k w[c][k] in(t + k dil)), in(i) being tail row i below keep =
+// (taps - 1) dil, else input row i - keep (rows in_stride apart). The tail then keeps the last
+// keep inputs, for the next pass.
+kernel void conv_silu(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                      device float* tail [[buffer(2)]], device const float* w [[buffer(3)]],
+                      constant ConvParams& p [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+    if (c >= p.ch) return;
+    uint keep = (p.taps - 1) * p.dil;
+    device const float* wc = w + ulong(c) * p.taps;
+    for (uint t = 0; t < p.n; t++) {
+        float s = 0;
+        for (uint k = 0; k < p.taps; k++) {
+            uint i = t + k * p.dil;
+            s += wc[k] * (i < keep ? tail[ulong(i) * p.ch + c] : x[ulong(i - keep) * p.in_stride + c]);
+        }
+        out[ulong(t) * p.ch + c] = s / (1.0f + exp(-s));
+    }
+    // Row r of the new tail is input n + r of tail ++ x, which no earlier row overwrote.
+    for (uint r = 0; r < keep; r++) {
+        uint i = p.n + r;
+        tail[ulong(r) * p.ch + c] = i < keep ? tail[ulong(i) * p.ch + c] : x[ulong(i - keep) * p.in_stride + c];
+    }
+}
+
+struct DeltaParams { uint n; uint dk; uint n_k; uint n_v; uint ch; uint zstride; float eps; float scale; };
+
+// Gated DeltaNet, a threadgroup per value head h and a thread per state column j, over n tokens
+// in order. Per token: q and k (key head h % n_k) scaled to unit length; S = decay S; delta =
+// (v - k^T S) beta; S += k delta^T; o = q^T S / sqrt(dk), computed from the old S as decay q^T S
+// + (q . k) delta; then o is RMS-normed over the head, times norm and sigmoid(z). beta =
+// sigmoid(ba[t][h]), decay = exp(softplus(ba[t][n_v + h] + dt_bias[h]) a[h]).
+kernel void delta_net(device const float* qkv [[buffer(0)]], device const float* z [[buffer(1)]],
+                      device const float* ba [[buffer(2)]], device const float* dt_bias [[buffer(3)]],
+                      device const float* a [[buffer(4)]], device const float* norm [[buffer(5)]],
+                      device float* S [[buffer(6)]], device float* o [[buffer(7)]],
+                      constant DeltaParams& p [[buffer(8)]],
+                      uint h [[threadgroup_position_in_grid]], uint j [[thread_position_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[32];
+    threadgroup float kq[2 * 256];
+    uint kh = h % p.n_k, n_sg = (p.dk + 31) / 32;
+    device float* Sh = S + ulong(h) * p.dk * p.dk;
+    for (uint t = 0; t < p.n; t++) {
+        device const float* row = qkv + ulong(t) * p.ch;
+        float qv = row[kh * p.dk + j];
+        float kv = row[(p.n_k + kh) * p.dk + j];
+        float vv = row[2 * p.n_k * p.dk + h * p.dk + j];
+        qv *= rsqrt(tg_reduce_sum(qv * qv, red, lane, sg, n_sg) + p.eps);
+        kv *= rsqrt(tg_reduce_sum(kv * kv, red, lane, sg, n_sg) + p.eps);
+        float qk = tg_reduce_sum(qv * kv, red, lane, sg, n_sg);
+        kq[j] = kv;
+        kq[p.dk + j] = qv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const float* bt = ba + ulong(t) * 2 * p.n_v;
+        float beta = 1.0f / (1.0f + exp(-bt[h]));
+        float al = bt[p.n_v + h] + dt_bias[h];
+        float decay = exp((al > 20.0f ? al : log(1.0f + exp(al))) * a[h]);
+        float ks = 0, qs = 0;
+        for (uint i = 0; i < p.dk; i++) {
+            float sv = Sh[i * p.dk + j];
+            ks += kq[i] * sv;
+            qs += kq[p.dk + i] * sv;
+        }
+        float delta = (vv - decay * ks) * beta;
+        float out = (decay * qs + qk * delta) * p.scale;
+        for (uint i = 0; i < p.dk; i++) Sh[i * p.dk + j] = decay * Sh[i * p.dk + j] + kq[i] * delta;
+        float ms = tg_reduce_sum(out * out, red, lane, sg, n_sg) / float(p.dk);
+        float zv = z[ulong(t) * p.zstride + h * p.dk + j];
+        o[ulong(t) * p.n_v * p.dk + h * p.dk + j] = out * rsqrt(ms + p.eps) * norm[j] / (1.0f + exp(-zv));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// a *= sigmoid(b) for m tokens of nh heads of w values: a contiguous, b laid out as the in_*
+// fields say (Qwen4's attention gate, interleaved with the queries).
+kernel void mul_sigmoid_heads(device float* a [[buffer(0)]], device const float* b [[buffer(1)]],
+                              constant HeadsParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.m * p.nh * p.w) return;
+    uint j = i % p.w, r = i / p.w, hh = r % p.nh, t = r / p.nh;
+    float g = b[ulong(t) * p.in_row + hh * p.in_head + p.in_off + j];
+    a[i] *= 1.0f / (1.0f + exp(-g));
+}
+
+struct PleParams { uint d; uint hc; float rd; };
+
+// The n-gram embedding's gate, a threadgroup per (token, stream) row r of d: s = key[r] .
+// query[r] rd, gated[r] = value[r / hc] sigmoid(sign(s) sqrt(max(|s|, 1e-6))).
+kernel void ple_gate(device const float* key [[buffer(0)]], device const float* query [[buffer(1)]],
+                     device const float* value [[buffer(2)]], device float* gated [[buffer(3)]],
+                     constant PleParams& p [[buffer(4)]],
+                     uint r [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                     uint tgs [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[32];
+    ulong at = ulong(r) * p.d;
+    float s = 0;
+    for (uint i = tid; i < p.d; i += tgs) s += key[at + i] * query[at + i];
+    s = tg_reduce_sum(s, red, lane, sg, (tgs + 31) / 32) * p.rd;
+    float sign = s > 0.0f ? 1.0f : s < 0.0f ? -1.0f : 0.0f;
+    float g = 1.0f / (1.0f + exp(-sign * sqrt(max(fabs(s), 1e-6f))));
+    device const float* v = value + ulong(r / p.hc) * p.d;
+    for (uint i = tid; i < p.d; i += tgs) gated[at + i] = v[i] * g;
+}

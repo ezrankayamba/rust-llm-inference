@@ -113,9 +113,16 @@ const FEW_SIMDGROUPS: usize = 8;
 /// the head sizes that kernel is compiled for; other sizes and f32 caches take the general one.
 const ATTN_STAGED_HEADS: u32 = 4;
 const ATTN_STAGED_DIMS: [usize; 5] = [16, 32, 64, 96, 128];
-const OTHER_KERNELS: [&str; 46] = [
+const OTHER_KERNELS: [&str; 53] = [
     "attention_mla_f16",
     "attention_mla_f32",
+    "hc_silu",
+    "hc_merge",
+    "hc_combine",
+    "conv_silu",
+    "delta_net",
+    "mul_sigmoid_heads",
+    "ple_gate",
     "copy_heads",
     "matvec4_q4_k",
     "matvec4_q6_k",
@@ -509,6 +516,52 @@ struct NormParams {
     n: u32,
     eps: f32,
     stride: u32,
+    /// Row r takes weight row r % period.
+    period: u32,
+}
+#[repr(C)]
+struct HcParams {
+    n: u32,
+    d: u32,
+    hc: u32,
+    rank: u32,
+    stride: u32,
+    inv: f32,
+}
+#[repr(C)]
+struct ConvParams {
+    n: u32,
+    ch: u32,
+    taps: u32,
+    dil: u32,
+    in_stride: u32,
+}
+#[repr(C)]
+struct DeltaParams {
+    n: u32,
+    dk: u32,
+    n_k: u32,
+    n_v: u32,
+    ch: u32,
+    zstride: u32,
+    eps: f32,
+    scale: f32,
+}
+#[repr(C)]
+struct PleParams {
+    d: u32,
+    hc: u32,
+    rd: f32,
+}
+
+/// The shapes of a gated DeltaNet layer for [`Batch::delta_net`]: key (and value) head size,
+/// key heads, value heads.
+#[derive(Clone, Copy)]
+pub struct DeltaShape {
+    pub dk: usize,
+    pub n_k: usize,
+    pub n_v: usize,
+    pub eps: f32,
 }
 #[repr(C)]
 struct HeadsParams {
@@ -521,6 +574,18 @@ struct HeadsParams {
     out_row: u32,
     out_head: u32,
     out_off: u32,
+}
+
+fn hc_params(n: usize, d: usize, hc: usize, rank: usize, stride: usize, inv: f32) -> HcParams {
+    let u = |v: usize| u32::try_from(v).expect("fits u32");
+    HcParams {
+        n: u(n),
+        d: u(d),
+        hc: u(hc),
+        rank: u(rank),
+        stride: u(stride),
+        inv,
+    }
 }
 
 /// One side of [`Batch::copy_heads`]: a head's values start at `t * row + h * head + off`.
@@ -1587,7 +1652,23 @@ impl Batch<'_> {
 
     /// RMS-normalizes `rows` consecutive rows of `n` from `x` into `out` (may alias).
     pub fn rmsnorm(&mut self, x: At<'_>, out: At<'_>, w: &GpuBuf, rows: usize, n: usize, eps: f32) {
-        self.rmsnorm_strided(x, out, w, rows, n, n, eps);
+        self.rmsnorm_with(x, out, w, rows, n, n, 1, eps);
+    }
+
+    /// [`Batch::rmsnorm`] where row `r` takes weight row `r % period` (`w` holds `period`
+    /// rows of `n`): Qwen4's residual streams, each normed with its own weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_periodic(
+        &mut self,
+        x: At<'_>,
+        out: At<'_>,
+        w: &GpuBuf,
+        rows: usize,
+        n: usize,
+        period: usize,
+        eps: f32,
+    ) {
+        self.rmsnorm_with(x, out, w, rows, n, n, period, eps);
     }
 
     /// [`Batch::rmsnorm`] of the first `n` values of rows `stride` apart, in `x` and `out`.
@@ -1602,9 +1683,24 @@ impl Batch<'_> {
         stride: usize,
         eps: f32,
     ) {
-        assert!(n <= stride && rows >= 1);
+        self.rmsnorm_with(x, out, w, rows, n, stride, 1, eps);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_with(
+        &mut self,
+        x: At<'_>,
+        out: At<'_>,
+        w: &GpuBuf,
+        rows: usize,
+        n: usize,
+        stride: usize,
+        period: usize,
+        eps: f32,
+    ) {
+        assert!(n <= stride && rows >= 1 && period >= 1);
         let end = (rows - 1) * stride + n;
-        assert!(x.1 + end <= x.0.len && out.1 + end <= out.0.len && n <= w.len);
+        assert!(x.1 + end <= x.0.len && out.1 + end <= out.0.len && n * period <= w.len);
         self.bind(0, x);
         self.bind(1, out);
         self.bind(2, w.into());
@@ -1615,6 +1711,7 @@ impl Batch<'_> {
                 n: n as u32,
                 eps,
                 stride,
+                period: period as u32,
             },
         );
         // A thread per two values, up to the largest threadgroup: one that reads several
@@ -1702,6 +1799,249 @@ impl Batch<'_> {
             n.div_ceil(ELT_THREADS),
             ELT_THREADS,
         );
+    }
+
+    /// `act[t][r] = silu(lo[t][r] * inv)` for the first `rank` values of `n` rows of `lo`,
+    /// `stride` apart (a hyper-connection's low-rank activation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_silu(
+        &mut self,
+        lo: At<'_>,
+        act: At<'_>,
+        n: usize,
+        rank: usize,
+        stride: usize,
+        inv: f32,
+    ) {
+        assert!(rank <= stride && lo.1 + (n - 1) * stride + rank <= lo.0.len);
+        assert!(act.1 + n * rank <= act.0.len);
+        self.bind(0, lo);
+        self.bind(1, act);
+        let p = hc_params(n, 0, 0, rank, stride, inv);
+        self.params(2, &p);
+        self.dispatch(
+            self.gpu.other("hc_silu"),
+            (n * rank).div_ceil(ELT_THREADS),
+            ELT_THREADS,
+        );
+    }
+
+    /// `h[t] = inv * sum_s xn[t][s] * sigmoid(g[t][s])` over `hc` streams of `d` for `n`
+    /// rows, and `zero[t] = 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_merge(
+        &mut self,
+        xn: At<'_>,
+        g: At<'_>,
+        h: At<'_>,
+        zero: At<'_>,
+        n: usize,
+        d: usize,
+        hc: usize,
+    ) {
+        let wide = n * hc * d;
+        assert!(xn.1 + wide <= xn.0.len && g.1 + wide <= g.0.len);
+        assert!(h.1 + n * d <= h.0.len && zero.1 + n * d <= zero.0.len);
+        self.bind(0, xn);
+        self.bind(1, g);
+        self.bind(2, h);
+        self.bind(3, zero);
+        self.params(4, &hc_params(n, d, hc, 0, 0, 1.0 / hc as f32));
+        self.dispatch(
+            self.gpu.other("hc_merge"),
+            (n * d).div_ceil(ELT_THREADS),
+            ELT_THREADS,
+        );
+    }
+
+    /// `x[t][s] += 2 sigmoid(lo[t][rank + s] * inv) * out[t]` for `n` rows of `hc` streams of
+    /// `d`, `lo`'s rows `stride` apart.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine(
+        &mut self,
+        x: At<'_>,
+        out: At<'_>,
+        lo: At<'_>,
+        n: usize,
+        d: usize,
+        hc: usize,
+        rank: usize,
+        stride: usize,
+    ) {
+        assert!(x.1 + n * hc * d <= x.0.len && out.1 + n * d <= out.0.len);
+        assert!(rank + hc <= stride && lo.1 + n * stride <= lo.0.len);
+        self.bind(0, x);
+        self.bind(1, out);
+        self.bind(2, lo);
+        self.params(3, &hc_params(n, d, hc, rank, stride, 1.0 / hc as f32));
+        self.dispatch(
+            self.gpu.other("hc_combine"),
+            (n * hc * d).div_ceil(ELT_THREADS),
+            ELT_THREADS,
+        );
+    }
+
+    /// A depthwise causal conv of `taps` taps `dil` apart and silu over `n` rows of `ch`
+    /// channels of `x` (rows `in_stride` apart) into `out`, continuing from `tail`, the last
+    /// `(taps - 1) * dil` inputs of the pass before, which it then updates. `w` holds `taps`
+    /// weights per channel, oldest first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_silu(
+        &mut self,
+        x: At<'_>,
+        in_stride: usize,
+        out: At<'_>,
+        tail: &GpuBuf,
+        w: &GpuBuf,
+        n: usize,
+        ch: usize,
+        taps: usize,
+        dil: usize,
+    ) {
+        assert!(n >= 1 && taps >= 1 && ch <= in_stride);
+        assert!(x.1 + (n - 1) * in_stride + ch <= x.0.len && out.1 + n * ch <= out.0.len);
+        assert!(tail.len == (taps - 1) * dil * ch && w.len == taps * ch);
+        self.bind(0, x);
+        self.bind(1, out);
+        self.bind(2, tail.into());
+        self.bind(3, w.into());
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            4,
+            &ConvParams {
+                n: u(n),
+                ch: u(ch),
+                taps: u(taps),
+                dil: u(dil),
+                in_stride: u(in_stride),
+            },
+        );
+        self.dispatch(
+            self.gpu.other("conv_silu"),
+            ch.div_ceil(ELT_THREADS),
+            ELT_THREADS,
+        );
+    }
+
+    /// Gated DeltaNet over `n` tokens: `qkv` holds each token's conv output (query heads, key
+    /// heads, value heads), `z` its output gate (rows `zstride` apart), `ba` its beta and alpha
+    /// logits per value head; `s` is the state (a `dk x dk` matrix per value head), updated in
+    /// place; `o` gets each token's normed, gated output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_net(
+        &mut self,
+        qkv: At<'_>,
+        z: At<'_>,
+        zstride: usize,
+        ba: At<'_>,
+        dt_bias: &GpuBuf,
+        a: &GpuBuf,
+        norm: &GpuBuf,
+        s: &GpuBuf,
+        o: At<'_>,
+        n: usize,
+        sh: DeltaShape,
+    ) {
+        let DeltaShape { dk, n_k, n_v, eps } = sh;
+        let (vd, ch) = (dk * n_v, dk * (2 * n_k + n_v));
+        assert!(n >= 1 && dk <= 256 && n_v.is_multiple_of(n_k));
+        assert!(qkv.1 + n * ch <= qkv.0.len && z.1 + (n - 1) * zstride + vd <= z.0.len);
+        assert!(ba.1 + n * 2 * n_v <= ba.0.len && o.1 + n * vd <= o.0.len);
+        assert!(dt_bias.len == n_v && a.len == n_v && norm.len == dk && s.len == n_v * dk * dk);
+        self.bind(0, qkv);
+        self.bind(1, z);
+        self.bind(2, ba);
+        self.bind(3, dt_bias.into());
+        self.bind(4, a.into());
+        self.bind(5, norm.into());
+        self.bind(6, s.into());
+        self.bind(7, o);
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            8,
+            &DeltaParams {
+                n: u(n),
+                dk: u(dk),
+                n_k: u(n_k),
+                n_v: u(n_v),
+                ch: u(ch),
+                zstride: u(zstride),
+                eps,
+                scale: 1.0 / (dk as f32).sqrt(),
+            },
+        );
+        self.dispatch(self.gpu.other("delta_net"), n_v, dk);
+    }
+
+    /// `a *= sigmoid(b)` for `m` tokens of `nh` heads of `w` values: `a` contiguous, `b` laid
+    /// out as `from`.
+    pub fn mul_sigmoid_heads(
+        &mut self,
+        a: At<'_>,
+        b: At<'_>,
+        from: Heads,
+        m: usize,
+        nh: usize,
+        w: usize,
+    ) {
+        let last = (m - 1) * from.row + (nh - 1) * from.head + from.off + w;
+        assert!(m >= 1 && nh >= 1 && b.1 + last <= b.0.len && a.1 + m * nh * w <= a.0.len);
+        self.bind(0, a);
+        self.bind(1, b);
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            2,
+            &HeadsParams {
+                m: u(m),
+                nh: u(nh),
+                w: u(w),
+                in_row: u(from.row),
+                in_head: u(from.head),
+                in_off: u(from.off),
+                out_row: 0,
+                out_head: 0,
+                out_off: 0,
+            },
+        );
+        self.dispatch(
+            self.gpu.other("mul_sigmoid_heads"),
+            (m * nh * w).div_ceil(ELT_THREADS),
+            ELT_THREADS,
+        );
+    }
+
+    /// Qwen4's n-gram embedding gate for `rows` (token, stream) rows of `d`: each row of
+    /// `gated` is its token's `value` row times a sigmoid of `key . query / sqrt(d)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate(
+        &mut self,
+        key: At<'_>,
+        query: At<'_>,
+        value: At<'_>,
+        gated: At<'_>,
+        rows: usize,
+        d: usize,
+        hc: usize,
+    ) {
+        assert!(rows >= 1 && rows.is_multiple_of(hc));
+        for b in [key, query, gated] {
+            assert!(b.1 + rows * d <= b.0.len);
+        }
+        assert!(value.1 + rows / hc * d <= value.0.len);
+        self.bind(0, key);
+        self.bind(1, query);
+        self.bind(2, value);
+        self.bind(3, gated);
+        self.params(
+            4,
+            &PleParams {
+                d: d as u32,
+                hc: hc as u32,
+                rd: 1.0 / (d as f32).sqrt(),
+            },
+        );
+        let threads = (d / 2).next_multiple_of(32).clamp(32, REDUCE_THREADS);
+        self.dispatch(self.gpu.other("ple_gate"), rows, threads);
     }
 
     /// `a += b`

@@ -31,73 +31,73 @@ const CHECKPOINTS: usize = 4;
 
 /// A hyper-connection: the streams' norm, the low-rank map down (its last `hc` rows, where it
 /// has them, are each stream's output weight) and back up to a weight per stream and value.
-struct HcMix {
-    norm: Vec<f32>,
-    down: Weight,
-    up: Weight,
-    inject: bool,
+pub(crate) struct HcMix {
+    pub(crate) norm: Vec<f32>,
+    pub(crate) down: Weight,
+    pub(crate) up: Weight,
+    pub(crate) inject: bool,
 }
 
-struct Delta {
+pub(crate) struct Delta {
     /// Rows: queries, keys and values (the conv's channels), then the output gate `z`.
-    qkvz: Weight,
+    pub(crate) qkvz: Weight,
     /// Rows: each value head's beta, then its alpha.
-    ba: Weight,
+    pub(crate) ba: Weight,
     /// Per channel, the conv's taps, oldest first.
-    conv: Vec<f32>,
-    dt_bias: Vec<f32>,
+    pub(crate) conv: Vec<f32>,
+    pub(crate) dt_bias: Vec<f32>,
     /// `-exp(A_log)` per value head.
-    a: Vec<f32>,
-    norm: Vec<f32>,
-    out: Weight,
+    pub(crate) a: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) out: Weight,
 }
 
-struct Indexer {
-    q: Weight,
-    k: Weight,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
+pub(crate) struct Indexer {
+    pub(crate) q: Weight,
+    pub(crate) k: Weight,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
 }
 
-struct Attn {
+pub(crate) struct Attn {
     /// Per head: its query, then a gate per value of its output.
-    wq: Weight,
-    wk: Weight,
-    wv: Weight,
-    wo: Weight,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    indexer: Option<Indexer>,
+    pub(crate) wq: Weight,
+    pub(crate) wk: Weight,
+    pub(crate) wv: Weight,
+    pub(crate) wo: Weight,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
+    pub(crate) indexer: Option<Indexer>,
 }
 
-enum Mixer {
+pub(crate) enum Mixer {
     Delta(Delta),
     Attn(Attn),
 }
 
-struct Ple {
-    key: Weight,
-    value: Weight,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
+pub(crate) struct Ple {
+    pub(crate) key: Weight,
+    pub(crate) value: Weight,
+    pub(crate) norm_key: Vec<f32>,
+    pub(crate) norm_query: Vec<f32>,
+    pub(crate) norm_conv: Vec<f32>,
     /// Per channel, the conv's taps, oldest first.
-    conv: Vec<f32>,
+    pub(crate) conv: Vec<f32>,
 }
 
-struct Layer {
-    hc_attn: HcMix,
-    hc_ffn: HcMix,
-    mixer: Mixer,
-    ffn: Ffn,
-    ple: Option<Ple>,
+pub(crate) struct Layer {
+    pub(crate) hc_attn: HcMix,
+    pub(crate) hc_ffn: HcMix,
+    pub(crate) mixer: Mixer,
+    pub(crate) ffn: Ffn,
+    pub(crate) ple: Option<Ple>,
 }
 
-pub(super) struct Weights {
-    layers: Vec<Layer>,
-    out_hc: HcMix,
+pub(crate) struct Weights {
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) out_hc: HcMix,
     /// The n-gram embedding table.
-    table: Option<Weight>,
+    pub(crate) table: Option<Weight>,
 }
 
 #[derive(Clone, Default)]
@@ -434,20 +434,28 @@ impl Model {
 
         let n = ids.len();
         let mut last = Vec::new();
+        let mut logits = Vec::new();
         for (c, chunk) in ids.chunks(CPU_CHUNK).enumerate() {
             let at = c * CPU_CHUNK;
-            let x = self.q4_chunk(
-                w,
-                q,
-                st,
-                &mut sess.k,
-                &mut sess.v,
-                &hist[..back + at + chunk.len()],
-                start + at,
-                chunk.len(),
-            );
-            let tail = super::rows_in(at, at + chunk.len(), n, rows);
-            last.extend_from_slice(&x[(chunk.len() - tail) * wide..]);
+            let (pos, m) = (start + at, chunk.len());
+            let hist = &hist[..back + at + m];
+            let mut x = self.q4_embed(chunk, wide);
+            let emb = q.ple.as_ref().map(|pc| self.ple_emb(pc, w, hist, pos, m));
+            let tail = super::rows_in(at, at + m, n, rows);
+            let mut first = 0;
+            if let Some(a) = &self.accel {
+                let state = sess.accel.get_or_insert_with(|| a.new_state(sess.max_ctx));
+                let mut l = vec![0.0; tail * self.output.rows];
+                let want = (tail > 0).then_some(&mut l[..]);
+                if a.forward_streams(self, state.as_mut(), &mut x, emb.as_deref(), pos, want) {
+                    logits.extend_from_slice(&l);
+                    continue;
+                }
+                first = a.layers();
+            }
+            let (kc, vc) = (&mut sess.k, &mut sess.v);
+            self.q4_layers(w, q, st, kc, vc, emb.as_deref(), &mut x, pos, m, first);
+            last.extend_from_slice(&x[(m - tail) * wide..]);
         }
         st.done = start + n;
         if tokens.len() > 1
@@ -459,31 +467,20 @@ impl Model {
         if rows == 0 {
             return None;
         }
+        if !logits.is_empty() {
+            return Some(logits);
+        }
         let (h, _) = self.hc_mix(&w.out_hc, &last, rows);
         let mut logits = vec![0.0; rows * self.output.rows];
         self.matmul(&self.output, &h, &mut logits, rows);
         Some(logits)
     }
 
-    /// Runs every layer over `n` tokens at positions `pos..`, the last `n` of `hist`, and
-    /// returns their residual streams.
-    #[allow(clippy::too_many_arguments)]
-    fn q4_chunk(
-        &self,
-        w: &Weights,
-        q: &Config4,
-        st: &mut State,
-        kc: &mut [KvCache],
-        vc: &mut [KvCache],
-        hist: &[u32],
-        pos: usize,
-        n: usize,
-    ) -> Vec<f32> {
+    /// The residual streams of `ids`: each stream starts as the token's embedding.
+    fn q4_embed(&self, ids: &[u32], wide: usize) -> Vec<f32> {
         let d = self.cfg.n_embd;
-        let wide = q.hc * d;
-        let ids = &hist[hist.len() - n..];
         let embd = self.mat(&self.embd);
-        let mut x = vec![0.0; n * wide];
+        let mut x = vec![0.0; ids.len() * wide];
         x.par_chunks_exact_mut(wide).zip(ids).for_each(|(x, &t)| {
             embd.dequantize_row_into(t as usize, &mut x[..d]);
             super::apply_scale(&self.embd, &mut x[..d]);
@@ -491,12 +488,32 @@ impl Model {
             rest.chunks_exact_mut(d)
                 .for_each(|s| s.copy_from_slice(first));
         });
+        x
+    }
+
+    /// Runs layers `first..` over the residual streams `x` of `n` tokens at positions `pos..`;
+    /// `emb` is their n-gram embedding rows ([`Model::ple_emb`]).
+    #[allow(clippy::too_many_arguments)]
+    fn q4_layers(
+        &self,
+        w: &Weights,
+        q: &Config4,
+        st: &mut State,
+        kc: &mut [KvCache],
+        vc: &mut [KvCache],
+        emb: Option<&[f32]>,
+        x: &mut [f32],
+        pos: usize,
+        n: usize,
+        first: usize,
+    ) {
+        let d = self.cfg.n_embd;
         let mut out = vec![0.0; n * d];
-        for (l, layer) in w.layers.iter().enumerate() {
-            if let (Some(ple), Some(pc)) = (&layer.ple, &q.ple) {
-                self.q4_ple(ple, pc, w, q, &mut st.ple_tail, &mut x, hist, pos, n);
+        for (l, layer) in w.layers.iter().enumerate().skip(first) {
+            if let (Some(ple), Some(pc), Some(emb)) = (&layer.ple, &q.ple, emb) {
+                self.q4_ple(ple, pc, q, &mut st.ple_tail, x, emb, n);
             }
-            let (h, inj) = self.hc_mix(&layer.hc_attn, &x, n);
+            let (h, inj) = self.hc_mix(&layer.hc_attn, x, n);
             match &layer.mixer {
                 Mixer::Delta(dl) => self.delta_net(dl, q, &mut st.delta[l], &h, &mut out, n),
                 Mixer::Attn(a) => {
@@ -506,12 +523,11 @@ impl Model {
                     )
                 }
             }
-            hc_combine(&mut x, &out, &inj, q.hc, d);
-            let (h, inj) = self.hc_mix(&layer.hc_ffn, &x, n);
+            hc_combine(x, &out, &inj, q.hc, d);
+            let (h, inj) = self.hc_mix(&layer.hc_ffn, x, n);
             self.moe(&layer.ffn, &h, &mut out, n);
-            hc_combine(&mut x, &out, &inj, q.hc, d);
+            hc_combine(x, &out, &inj, q.hc, d);
         }
-        x
     }
 
     /// Mixes each row's streams into one input; returns those and, with `inject`, each
@@ -861,22 +877,16 @@ impl Model {
         qi
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn q4_ple(
+    /// The n-gram embedding's table rows for the last `n` tokens of `hist`, at positions
+    /// `pos..`: `pc.heads()` rows of `pc.dim` per token.
+    pub(crate) fn ple_emb(
         &self,
-        ple: &Ple,
         pc: &PleConfig,
         w: &Weights,
-        q: &Config4,
-        tail: &mut [f32],
-        x: &mut [f32],
         hist: &[u32],
         pos: usize,
         n: usize,
-    ) {
-        let d = self.cfg.n_embd;
-        let wide = q.hc * d;
-        let eps = self.cfg.rms_eps;
+    ) -> Vec<f32> {
         let table = self.mat(w.table.as_ref().expect("n-gram table"));
         let n_in = pc.heads() * pc.dim;
         let first = hist.len() - n;
@@ -891,10 +901,27 @@ impl Model {
                     table.dequantize_row_into(r as usize, row);
                 }
             });
+        emb
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q4_ple(
+        &self,
+        ple: &Ple,
+        pc: &PleConfig,
+        q: &Config4,
+        tail: &mut [f32],
+        x: &mut [f32],
+        emb: &[f32],
+        n: usize,
+    ) {
+        let d = self.cfg.n_embd;
+        let wide = q.hc * d;
+        let eps = self.cfg.rms_eps;
         let mut key = vec![0.0; n * wide];
-        self.matmul(&ple.key, &emb, &mut key, n);
+        self.matmul(&ple.key, emb, &mut key, n);
         let mut value = vec![0.0; n * d];
-        self.matmul(&ple.value, &emb, &mut value, n);
+        self.matmul(&ple.value, emb, &mut value, n);
         let rd = 1.0 / (d as f32).sqrt();
         let mut gated = vec![0.0; n * wide];
         gated

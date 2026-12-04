@@ -23,6 +23,8 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Mutex;
 
+mod qwen4;
+
 struct GpuLayer {
     attn_norm: GpuBuf,
     ffn_norm: GpuBuf,
@@ -92,15 +94,23 @@ struct Kv {
 
 impl Kv {
     fn new(m: &Metal, cap: usize, max_ctx: usize) -> Self {
-        let alloc = |dim: usize| {
-            (0..m.layers.len())
-                .map(|_| m.gpu.alloc_kv(cap.next_multiple_of(8) * dim, m.kv_half))
+        // Qwen4's DeltaNet layers have no cache.
+        let dims = match &m.q4 {
+            Some(q) => q.kv_dims(m.kv_dim),
+            None => vec![m.kv_dim; m.layers.len()],
+        };
+        let alloc = |scale: usize| {
+            dims.iter()
+                .map(|&dim| {
+                    m.gpu
+                        .alloc_kv(cap.next_multiple_of(8) * dim * scale, m.kv_half)
+                })
                 .collect()
         };
         Kv {
-            k: alloc(m.kv_dim),
+            k: alloc(1),
             // Latent attention reads its values from the key rows.
-            v: alloc(if m.mla { 0 } else { m.kv_dim }),
+            v: alloc(usize::from(!m.mla)),
             part: m.gpu.alloc(attention_part_len(m.n_head, m.head_dim, cap)),
             cap,
             max_ctx,
@@ -195,6 +205,8 @@ struct Metal {
     scratch: Mutex<Scratch>,
     /// Allocated on the first batched call.
     batch: Mutex<Option<Scratch>>,
+    /// Qwen4's layers, which are its own (`model::qwen4`): `layers` is empty then.
+    q4: Option<qwen4::Q4Gpu>,
 }
 
 fn experts_of(f: &Ffn) -> Vec<&Expert> {
@@ -933,7 +945,9 @@ impl Accelerator for Metal {
     }
 
     fn layers(&self) -> usize {
-        self.layers.len()
+        self.q4
+            .as_ref()
+            .map_or(self.layers.len(), qwen4::Q4Gpu::len)
     }
 
     fn prompt_slice(&self) -> usize {
@@ -945,7 +959,22 @@ impl Accelerator for Metal {
     }
 
     fn new_state(&self, max_ctx: usize) -> Box<dyn Any + Send> {
+        if self.q4.is_some() {
+            return Box::new(qwen4::new_state(self, max_ctx));
+        }
         Box::new(Kv::new(self, KV_INITIAL.min(max_ctx), max_ctx))
+    }
+
+    fn forward_streams(
+        &self,
+        model: &Model,
+        state: &mut (dyn Any + Send),
+        xs: &mut [f32],
+        ple: Option<&[f32]>,
+        pos: usize,
+        logits: Option<&mut [f32]>,
+    ) -> bool {
+        qwen4::forward(self, model, state, xs, ple, pos, logits)
     }
 
     fn forward(
@@ -1057,12 +1086,35 @@ fn layer_weights(layer: &Layer) -> Vec<&Weight> {
         weights.extend(a.q_a.as_ref().map(|(w, _)| w));
         weights.extend(a.k_b.iter().chain(&a.v_b));
     }
-    if let Ffn::Moe { router, shared, .. } = &layer.ffn {
+    weights.extend(ffn_weights(&layer.ffn));
+    weights
+}
+
+fn ffn_weights(ffn: &Ffn) -> Vec<&Weight> {
+    let mut weights = Vec::new();
+    if let Ffn::Moe { router, shared, .. } = ffn {
         weights.push(router);
         weights.extend(shared.as_ref().map(|(g, _)| g));
     }
-    for e in experts_of(&layer.ffn) {
+    for e in experts_of(ffn) {
         weights.extend([&e.gate, &e.up, &e.down]);
+    }
+    weights
+}
+
+/// Each layer's matrices.
+fn all_layer_weights(model: &Model) -> Vec<Vec<&Weight>> {
+    match &model.qwen4 {
+        Some(w) => qwen4::layer_weights(w),
+        None => model.layers.iter().map(layer_weights).collect(),
+    }
+}
+
+/// The matrices of the output head (and what comes before it).
+fn head_weights(model: &Model) -> Vec<&Weight> {
+    let mut weights = vec![&model.output];
+    if let Some(w) = &model.qwen4 {
+        weights.extend(qwen4::head_weights(w));
     }
     weights
 }
@@ -1070,11 +1122,31 @@ fn layer_weights(layer: &Layer) -> Vec<&Weight> {
 /// The matrices the GPU reads when the first `n` layers are offloaded (plus the output head
 /// when that is all of them).
 fn offloaded_weights(model: &Model, n: usize) -> Vec<&Weight> {
-    let mut weights: Vec<&Weight> = model.layers[..n].iter().flat_map(layer_weights).collect();
+    let mut weights: Vec<&Weight> = all_layer_weights(model)
+        .into_iter()
+        .take(n)
+        .flatten()
+        .collect();
     if n == model.cfg.n_layer {
-        weights.push(&model.output);
+        weights.extend(head_weights(model));
     }
     weights
+}
+
+/// The byte distance between consecutive experts' gate, up and down matrices, when the experts
+/// are evenly spaced slices of stacked tensors of types with id kernels (needed for routing on
+/// the GPU). Experts of a type without them (NVFP4, BF16) take the CPU-routed path.
+fn gpu_expert_strides(gpu: &Gpu, ffn: &Ffn) -> Option<[usize; 3]> {
+    match ffn {
+        Ffn::Moe { experts, .. }
+            if [experts[0].gate, experts[0].up, experts[0].down]
+                .iter()
+                .all(|w| gpu.has_matvec_id(w.ty)) =>
+        {
+            expert_strides(experts)
+        }
+        _ => None,
+    }
 }
 
 /// The file byte range covering `weights`.
@@ -1099,10 +1171,10 @@ fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
         .iter()
         .map(|&(b, m)| b..b + m.len())
         .collect();
-    let mut units: Vec<Range<usize>> = model.layers[..n]
-        .iter()
-        .flat_map(|l| {
-            let w = layer_weights(l);
+    let mut units: Vec<Range<usize>> = all_layer_weights(model)
+        .into_iter()
+        .take(n)
+        .flat_map(|w| {
             files
                 .iter()
                 .map(|f| {
@@ -1117,7 +1189,16 @@ fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
         })
         .collect();
     if n == model.cfg.n_layer {
-        units.push(span(&[&model.output]));
+        // Within one file each (a split model's head and its hyper-connection may not be).
+        let head = head_weights(model);
+        units.extend(files.iter().filter_map(|f| {
+            let inside: Vec<&Weight> = head
+                .iter()
+                .copied()
+                .filter(|w| f.contains(&w.offset))
+                .collect();
+            (!inside.is_empty()).then(|| span(&inside))
+        }));
     }
     units
 }
@@ -1203,17 +1284,20 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
     // The widest FFN among the layers. Not the output head, which has n_embd columns too:
     // counting its rows made the gate and up scratch a chunk of vocabulary-sized rows each
     // (622 MB on Qwen3-30B-A3B).
-    let max_ff = model.layers[..n]
-        .iter()
-        .flat_map(layer_weights)
+    let max_ff = all_layer_weights(model)
+        .into_iter()
+        .take(n)
+        .flatten()
         .filter(|w| w.cols == c.n_embd)
         .map(|w| w.rows)
         .max()
         .unwrap_or(0)
         .max(c.n_ff);
     let opt = |v: &Option<Vec<f32>>| v.as_ref().map(|v| gpu.upload(v));
-    let gpu_layers = model.layers[..n]
+    let gpu_layers = model
+        .layers
         .iter()
+        .take(n)
         .map(|l| GpuLayer {
             attn_norm: gpu.upload(&l.attn_norm),
             ffn_norm: gpu.upload(&l.ffn_norm),
@@ -1232,23 +1316,15 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
                 let ok = |w: &[Weight]| uniform_stride(w).filter(|_| gpu.has_matvec_id(w[0].ty));
                 Some([ok(&a.k_b)?, ok(&a.v_b)?])
             }),
-            // Experts of a type without id kernels (NVFP4, BF16) take the CPU-routed path.
-            expert_strides: match &l.ffn {
-                Ffn::Moe { experts, .. }
-                    if [experts[0].gate, experts[0].up, experts[0].down]
-                        .iter()
-                        .all(|w| gpu.has_matvec_id(w.ty)) =>
-                {
-                    expert_strides(experts)
-                }
-                _ => None,
-            },
+            expert_strides: gpu_expert_strides(&gpu, &l.ffn),
         })
         .collect();
     let logits = if covers_all { model.output.rows } else { 0 };
     let scratch = Scratch::new(&gpu, &c, max_ff, logits, 1, 1);
     let batchable = c.head_dim.is_multiple_of(8) && c.head_dim <= 256;
+    let q4 = model.qwen4.is_some().then(|| qwen4::attach(&gpu, model, n));
     let accel = Metal {
+        q4,
         batchable,
         kv_half: !model.precise,
         max_ff,

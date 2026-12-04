@@ -10,7 +10,7 @@ use rli_gguf::{Error, Gguf, Result};
 use std::any::Any;
 use std::collections::HashMap;
 
-mod qwen4;
+pub(crate) mod qwen4;
 
 /// Prompt tokens per CPU pass. The x86 block kernels decode each group of weight rows once per
 /// pass, which cost about as much as multiplying them by 64 tokens: 128 made prompts 21-24% faster
@@ -93,6 +93,20 @@ pub trait Accelerator: Send + Sync {
         logits: Option<&mut [f32]>,
     ) -> bool {
         forward_each(self, model, state, xs, pos, logits)
+    }
+    /// Qwen4: [`Accelerator::forward_batch`] over rows of residual streams (`hc * n_embd`
+    /// each), whose n-gram embedding layer reads `ple`, each token's table rows
+    /// ([`Model::ple_emb`]). Only backends that attach to Qwen4 implement it.
+    fn forward_streams(
+        &self,
+        _model: &Model,
+        _state: &mut (dyn Any + Send),
+        _xs: &mut [f32],
+        _ple: Option<&[f32]>,
+        _pos: usize,
+        _logits: Option<&mut [f32]>,
+    ) -> bool {
+        unreachable!("{} does not run Qwen4", self.name())
     }
 }
 
@@ -229,7 +243,7 @@ pub struct Model {
     /// transposes of older DeepSeek files' `attn_kv_b` key halves (`MlaLayer::k_b`).
     pub(crate) owned: Vec<u8>,
     /// Qwen4's layers, which `layers` leaves empty.
-    qwen4: Option<Box<qwen4::Weights>>,
+    pub(crate) qwen4: Option<Box<qwen4::Weights>>,
 }
 
 /// One layer's cached keys or values for the CPU layers: f16 (half the memory), or f32 when the
