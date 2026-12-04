@@ -1,4 +1,8 @@
 //! Memory-mapped GGUF (v2/v3) reader. Tensor data is never copied: views borrow the mapping.
+//!
+//! A model split into several files (llama.cpp's `-00001-of-0000N.gguf` shards) opens from its
+//! first file. Its tensor offsets then address the files as if they were concatenated, each
+//! starting where the one before it ends.
 
 pub mod writer;
 
@@ -108,7 +112,8 @@ pub struct TensorInfo {
     /// GGML order: `dims[0]` is the innermost (contiguous) dimension.
     pub dims: Vec<u64>,
     pub type_id: u32,
-    /// Absolute byte offset of the data within the file.
+    /// Absolute byte offset of the data within the file (past the earlier files' lengths, for
+    /// the later files of a split model).
     pub offset: usize,
 }
 
@@ -160,7 +165,10 @@ impl TensorInfo {
 }
 
 pub struct Gguf {
-    mmap: Mmap,
+    /// The first file's mapping, then the other shards' of a split model.
+    maps: Vec<Mmap>,
+    /// Where each mapping starts in the offsets of [`TensorInfo::offset`].
+    bases: Vec<usize>,
     pub version: u32,
     pub metadata: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
@@ -240,13 +248,76 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn map(path: &Path) -> Result<Mmap> {
+    let file = File::open(path)?;
+    // SAFETY: the mapping is read-only; mutating the file while it is open is unsupported, as
+    // with every mmap-based model loader.
+    Ok(unsafe { Mmap::map(&file)? })
+}
+
+/// The path of shard `no` (from 1) of `count`, from the first shard's path.
+fn shard_path(first: &Path, no: usize, count: usize) -> Result<std::path::PathBuf> {
+    let name = first
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let suffix = format!("-00001-of-{count:05}.gguf");
+    let stem = name.strip_suffix(&suffix).ok_or_else(|| {
+        Error::Format(format!(
+            "split model in {count} files: open the first, named *{suffix}"
+        ))
+    })?;
+    Ok(first.with_file_name(format!("{stem}-{no:05}-of-{count:05}.gguf")))
+}
+
 impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
-        // SAFETY: the mapping is read-only; mutating the file while it is open is unsupported,
-        // as with every mmap-based model loader.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse(mmap)
+        let path = path.as_ref();
+        let mut g = Self::parse(map(path)?)?;
+        let count = g.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        if count <= 1 {
+            return Ok(g);
+        }
+        if g.get("split.no").and_then(Value::as_u64) != Some(0) {
+            return Err(Error::Format("split.no of the first file is not 0".into()));
+        }
+        for no in 1..count {
+            let shard = Self::parse(map(&shard_path(path, no + 1, count)?)?)?;
+            if shard.get("split.no").and_then(Value::as_u64) != Some(no as u64) {
+                return Err(Error::Format(format!(
+                    "shard {} has the wrong split.no",
+                    no + 1
+                )));
+            }
+            g.append(shard)?;
+        }
+        let want = g.get("split.tensors.count").and_then(Value::as_u64);
+        if want != Some(g.tensors.len() as u64) {
+            return Err(Error::Format(format!(
+                "split model has {} tensors, split.tensors.count says {want:?}",
+                g.tensors.len()
+            )));
+        }
+        Ok(g)
+    }
+
+    /// Adds a later shard's tensors, at offsets past the files before it.
+    fn append(&mut self, shard: Gguf) -> Result<()> {
+        let base = self.data_len();
+        for mut t in shard.tensors {
+            t.offset += base;
+            if self
+                .by_name
+                .insert(t.name.clone(), self.tensors.len())
+                .is_some()
+            {
+                return Err(Error::Format(format!("duplicate tensor {}", t.name)));
+            }
+            self.tensors.push(t);
+        }
+        self.bases.push(base);
+        self.maps.extend(shard.maps);
+        Ok(())
     }
 
     fn parse(mmap: Mmap) -> Result<Self> {
@@ -328,7 +399,8 @@ impl Gguf {
             tensors.push(info);
         }
         Ok(Self {
-            mmap,
+            maps: vec![mmap],
+            bases: vec![0],
             version,
             metadata,
             tensors,
@@ -369,12 +441,30 @@ impl Gguf {
     }
 
     pub fn tensor_data(&self, t: &TensorInfo) -> Result<&[u8]> {
-        Ok(&self.mmap[t.offset..t.offset + t.n_bytes()?])
+        Ok(self.bytes(t.offset, t.n_bytes()?))
+    }
+
+    /// `len` bytes at `offset` (a [`TensorInfo::offset`] or a range within one tensor).
+    pub fn bytes(&self, offset: usize, len: usize) -> &[u8] {
+        let i = self.bases.partition_point(|&b| b <= offset) - 1;
+        let at = offset - self.bases[i];
+        &self.maps[i][at..at + len]
+    }
+
+    /// Bytes in all files together: offsets from here on are in none of them.
+    pub fn data_len(&self) -> usize {
+        self.bases.last().copied().unwrap_or(0) + self.maps.last().map_or(0, |m| m.len())
+    }
+
+    /// Whether the model is split into several files.
+    pub fn is_split(&self) -> bool {
+        self.maps.len() > 1
     }
 
     /// The whole mapped file, for backends that wrap it zero-copy (e.g. Metal shared buffers).
+    /// Only the first file of a split model, whose other tensors are past its end.
     pub fn mapped_bytes(&self) -> &[u8] {
-        &self.mmap
+        &self.maps[0]
     }
 
     /// A tensor viewed as a `rows x cols` matrix, flattening all dims past the first into rows.
@@ -438,6 +528,53 @@ mod tests {
             g.mapped_bytes().as_ptr() as usize % 32
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Writes shard `no` (from 0) of a `count`-file model named `stem` holding `tensors`.
+    fn shard(stem: &str, no: u16, count: u16, total: i32, tensors: &[(&str, &[f32])]) {
+        let mut wr = Writer::new();
+        wr.kv("split.no", Value::U16(no));
+        wr.kv("split.count", Value::U16(count));
+        wr.kv("split.tensors.count", Value::I32(total));
+        for (name, v) in tensors {
+            wr.tensor_f32(name, &[v.len() as u64], v);
+        }
+        let name = format!("{stem}-{:05}-of-{count:05}", no + 1);
+        wr.write(tmp_path(&name)).unwrap();
+    }
+
+    #[test]
+    fn opens_a_split_model_from_its_first_file() {
+        let stem = "split";
+        shard(stem, 0, 3, 3, &[("a", &[1.0, 2.0])]);
+        shard(stem, 1, 3, 3, &[("b", &[3.0, 4.0, 5.0])]);
+        shard(stem, 2, 3, 3, &[("c", &[6.0])]);
+        let paths: Vec<_> = (1..=3)
+            .map(|i| tmp_path(&format!("{stem}-{i:05}-of-00003")))
+            .collect();
+        let g = Gguf::open(&paths[0]);
+        paths.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        let g = g.unwrap();
+        assert!(g.is_split());
+        assert_eq!(g.f32_vec("a").unwrap(), [1.0, 2.0]);
+        assert_eq!(g.f32_vec("b").unwrap(), [3.0, 4.0, 5.0]);
+        assert_eq!(g.f32_vec("c").unwrap(), [6.0]);
+        let (b, c) = (g.tensor("b").unwrap().offset, g.tensor("c").unwrap().offset);
+        assert!(b > g.mapped_bytes().len() && c > b && c < g.data_len());
+        assert_eq!(g.bytes(c, 4), 6.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn rejects_a_split_model_with_a_shard_missing_a_tensor() {
+        let stem = "split-count";
+        shard(stem, 0, 2, 3, &[("a", &[1.0])]);
+        shard(stem, 1, 2, 3, &[("b", &[2.0])]);
+        let paths: Vec<_> = (1..=2)
+            .map(|i| tmp_path(&format!("{stem}-{i:05}-of-00002")))
+            .collect();
+        let g = Gguf::open(&paths[0]);
+        paths.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+        assert!(matches!(g, Err(Error::Format(_))));
     }
 
     #[test]

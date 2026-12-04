@@ -145,9 +145,12 @@ fn round_trunc(y: f32) -> i32 {
     t + (frac >= 0.5) as i32 - (frac <= -0.5) as i32
 }
 
-/// Whether `ty` has an integer kernel (half/full float rows use the f32 path).
+/// Whether `ty` has an integer kernel (half/full float rows and IQ4_NL use the f32 path).
 pub fn supports(ty: GgmlType) -> bool {
-    !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
+    !matches!(
+        ty,
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::IQ4_NL
+    )
 }
 
 #[inline(always)]
@@ -402,7 +405,9 @@ pub fn dot_row_q8_portable(ty: GgmlType, row: &[u8], a: &Q8Act) -> f32 {
                 }
             }
         }
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => panic!("{ty:?} has no integer kernel"),
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::IQ4_NL => {
+            panic!("{ty:?} has no integer kernel")
+        }
     }
     sum
 }

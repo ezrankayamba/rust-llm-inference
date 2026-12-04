@@ -22,6 +22,9 @@ pub enum GgmlType {
     Q6_K,
     /// NVIDIA's 4-bit float: E2M1 weights with a UE4M3 scale per 16, 64 to a block.
     NVFP4,
+    /// 4-bit indices into a fixed non-linear table ([`IQ4NL_VALUES`]), one scale per 32. Read
+    /// through the f32 path only: Qwen4's n-gram embedding table, of which a token uses 16 rows.
+    IQ4_NL,
 }
 
 pub const QK_K: usize = 256;
@@ -40,6 +43,7 @@ impl GgmlType {
             12 => Self::Q4_K,
             13 => Self::Q5_K,
             14 => Self::Q6_K,
+            20 => Self::IQ4_NL,
             30 => Self::BF16,
             40 => Self::NVFP4,
             _ => return None,
@@ -58,6 +62,7 @@ impl GgmlType {
             Self::Q4_K => 12,
             Self::Q5_K => 13,
             Self::Q6_K => 14,
+            Self::IQ4_NL => 20,
             Self::BF16 => 30,
             Self::NVFP4 => 40,
         }
@@ -67,7 +72,7 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::IQ4_NL => 32,
             Self::Q4_K | Self::Q5_K | Self::Q6_K => QK_K,
             Self::NVFP4 => 64,
         }
@@ -78,7 +83,7 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 => 2 + 16,
+            Self::Q4_0 | Self::IQ4_NL => 2 + 16,
             Self::Q4_1 => 2 + 2 + 16,
             Self::Q5_0 => 2 + 4 + 16,
             Self::Q5_1 => 2 + 2 + 4 + 16,
@@ -130,6 +135,11 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 /// go into the int8 kernels as they are, and [`ue4m3`] halves the scale to make up for it.
 pub const FP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+/// IQ4_NL's weights by 4-bit code (ggml `kvalues_iq4nl`), times the block scale.
+pub const IQ4NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 /// An NVFP4 sub-block scale: unsigned E4M3 (bias 7), times 0.5 for [`FP4_VALUES`]. As ggml
 /// decodes it: 0x7f (NaN) is 0 and the top bit is ignored.
 #[inline]
@@ -156,6 +166,13 @@ pub fn dequantize_block(ty: GgmlType, b: &[u8], y: &mut [f32]) {
             for j in 0..16 {
                 y[j] = ((qs[j] & 0xf) as i32 - 8) as f32 * d;
                 y[j + 16] = ((qs[j] >> 4) as i32 - 8) as f32 * d;
+            }
+        }
+        GgmlType::IQ4_NL => {
+            let d = f16_to_f32(le16(b, 0));
+            for (j, &q) in b[2..18].iter().enumerate() {
+                y[j] = IQ4NL_VALUES[(q & 0xf) as usize] as f32 * d;
+                y[j + 16] = IQ4NL_VALUES[(q >> 4) as usize] as f32 * d;
             }
         }
         GgmlType::Q4_1 => {
@@ -364,7 +381,7 @@ mod tests {
         let mut row: Vec<u8> = (0..ty.row_bytes(n)).map(|_| rng.next_u32() as u8).collect();
         let bb = ty.block_bytes();
         let scale_offsets: &[usize] = match ty {
-            GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q5_0 => &[0],
+            GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q5_0 | GgmlType::IQ4_NL => &[0],
             GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
             GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
             GgmlType::Q6_K => &[208],
@@ -403,7 +420,7 @@ mod tests {
         row
     }
 
-    const ALL: [GgmlType; 12] = [
+    const ALL: [GgmlType; 13] = [
         GgmlType::F32,
         GgmlType::F16,
         GgmlType::BF16,
@@ -416,6 +433,7 @@ mod tests {
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::NVFP4,
+        GgmlType::IQ4_NL,
     ];
 
     #[test]

@@ -696,10 +696,9 @@ impl Model {
     }
 
     pub(crate) fn mat(&self, w: &Weight) -> QMatrix<'_> {
-        let file = self.gguf.mapped_bytes();
-        let bytes = match w.offset.checked_sub(file.len()) {
+        let bytes = match w.offset.checked_sub(self.gguf.data_len()) {
             Some(at) => &self.owned[at..at + w.n_bytes()],
-            None => &file[w.offset..w.offset + w.n_bytes()],
+            None => self.gguf.bytes(w.offset, w.n_bytes()),
         };
         QMatrix::new(w.ty, w.rows, w.cols, bytes)
     }
@@ -1402,7 +1401,7 @@ fn mla_heads(
     check_shape(&p("attn_kv_b"), &kv_b, nh * per, m.kv_lora)?;
     let t = g.tensor(&p("attn_kv_b.weight")).expect("checked above");
     let mat = QMatrix::new(kv_b.ty, kv_b.rows, kv_b.cols, g.tensor_data(t)?);
-    let base = g.mapped_bytes().len();
+    let base = g.data_len();
     let (mut k_b, mut row) = (Vec::with_capacity(nh), vec![0.0; m.kv_lora]);
     for h in 0..nh {
         let mut tr = vec![0.0f32; m.kv_lora * m.nope];

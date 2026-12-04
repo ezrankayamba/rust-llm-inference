@@ -45,7 +45,8 @@ fn dequantize_matches_gguf_python_reference() {
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
-            GgmlType::NVFP4
+            GgmlType::NVFP4,
+            GgmlType::IQ4_NL
         ]
     );
 }
