@@ -1,5 +1,5 @@
 """Independent NumPy forward pass for llama/qwen2/qwen3(-moe)/deepseek2/spark2_5 GGUFs, to check
-the engine's logits.
+the engine's logits (qwen4exp goes to ref_forward_qwen4.py).
 
 usage: python scripts/ref_forward.py <model.gguf> <comma-separated token ids> <engine_logits.f32> [ref_out.f32]
        (needs `pip install gguf numpy`; get ids + logits from the `dump_logits` example)
@@ -20,6 +20,9 @@ r = GGUFReader(path)
 kv = {f.name: f.contents() for f in r.fields.values()}
 T = {t.name: t for t in r.tensors}
 arch = kv["general.architecture"]
+if arch == "qwen4exp":  # four residual streams, recurrent layers: a script of its own
+    import os, runpy
+    runpy.run_path(os.path.join(os.path.dirname(__file__), "ref_forward_qwen4.py"), run_name="__main__")
 
 
 def W(n):
