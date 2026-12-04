@@ -92,7 +92,8 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
             model.cfg.arch_name
         )));
     }
-    // Both backends wrap or upload ranges of one mapping.
+    // CUDA uploads ranges of one mapping.
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
     if model.gguf().is_split() {
         return Err(BackendError(
             "a model split into several files has no GPU support yet".into(),

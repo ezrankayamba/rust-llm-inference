@@ -78,7 +78,8 @@ Design points that span files:
 
 - **Memory is the primary budget.** Weights stay in the mmap. Metal wraps the offloaded
   layers' weights as no-copy `MTLBuffer`s (unified memory), each at most `maxBufferLength`
-  (14.3 GB on this 24 GB Mac), packed from per-layer file ranges so a tensor never straddles two;
+  (14.3 GB on this 24 GB Mac), packed from per-layer file ranges so a tensor never straddles two (per layer and file for a
+  model split into several files: `Gpu::new_files`, `file_spans`);
   kernels bind the buffer holding their tensor. CUDA copies only the offloaded layers' weights into a VRAM
   arena (partial offload, `--gpu-layers N`); the remaining layers run on the CPU. The Metal KV
   cache is f16 (f32 when `Model.precise` is set at attach time), starts at 256 positions and

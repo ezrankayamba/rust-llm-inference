@@ -312,6 +312,33 @@ pub fn buffer_spans(units: &[Range<usize>], max: usize) -> Result<Vec<Range<usiz
     Ok(spans)
 }
 
+/// [`buffer_spans`] for weights spread over several files (a split model), each mapping at
+/// `(base, len)` in the offsets `units` use: a span never crosses from one file into the next,
+/// and spans are page-rounded within their file. Returns each span's file index and its range
+/// within that file. Errors if a unit is not within one file.
+pub fn file_spans(
+    files: &[(usize, usize)],
+    units: &[Range<usize>],
+    max: usize,
+) -> Result<Vec<(usize, Range<usize>)>, String> {
+    let mut out = Vec::new();
+    let units: Vec<&Range<usize>> = units.iter().filter(|u| u.start < u.end).collect();
+    let mut placed = 0;
+    for (f, &(base, len)) in files.iter().enumerate() {
+        let inside: Vec<Range<usize>> = units
+            .iter()
+            .filter(|u| u.start >= base && u.end <= base + len)
+            .map(|u| u.start - base..u.end - base)
+            .collect();
+        placed += inside.len();
+        out.extend(buffer_spans(&inside, max)?.into_iter().map(|s| (f, s)));
+    }
+    if placed != units.len() {
+        return Err("a weight range is not within one file".into());
+    }
+    Ok(out)
+}
+
 /// The largest buffer the default Metal device can create, or `None` without a device.
 pub fn max_buffer_len() -> Option<usize> {
     MTLCreateSystemDefaultDevice().map(|d| d.maxBufferLength())
@@ -586,10 +613,8 @@ impl Gpu {
     /// lifetime of the returned value; the pages up to the next page boundary must be mapped
     /// (true for any `mmap` of the file).
     pub unsafe fn new(mapped: &[u8], units: &[Range<usize>]) -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device available")?;
-        let max = device.maxBufferLength();
         // SAFETY: forwarded from the caller.
-        unsafe { Self::with_device(device, mapped, units, max) }
+        unsafe { Self::new_files(&[(0, mapped)], units, None) }
     }
 
     /// [`Gpu::new`] with buffers capped at `max` bytes (below `maxBufferLength`), so tests can
@@ -602,30 +627,35 @@ impl Gpu {
         units: &[Range<usize>],
         max: usize,
     ) -> Result<Self, String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device available")?;
-        let max = max.min(device.maxBufferLength());
         // SAFETY: forwarded from the caller.
-        unsafe { Self::with_device(device, mapped, units, max) }
+        unsafe { Self::new_files(&[(0, mapped)], units, Some(max)) }
     }
 
+    /// [`Gpu::new`] (or [`Gpu::new_capped`] with `max`) over the files of a split model: each
+    /// `(base, mapping)` holds offsets `base..base + mapping.len()`, and each unit lies within
+    /// one of them.
+    ///
     /// # Safety
-    /// As for [`Gpu::new`].
-    unsafe fn with_device(
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-        mapped: &[u8],
+    /// As for [`Gpu::new`], for every mapping.
+    pub unsafe fn new_files(
+        files: &[(usize, &[u8])],
         units: &[Range<usize>],
-        max: usize,
+        max: Option<usize>,
     ) -> Result<Self, String> {
-        assert!(
-            units
-                .iter()
-                .all(|u| u.start <= u.end && u.end <= mapped.len())
-        );
-        if !(mapped.as_ptr() as usize).is_multiple_of(page_size()) {
+        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device available")?;
+        let max = max.map_or(device.maxBufferLength(), |m| {
+            m.min(device.maxBufferLength())
+        });
+        if files
+            .iter()
+            .any(|(_, m)| !(m.as_ptr() as usize).is_multiple_of(page_size()))
+        {
             return Err("weights mapping is not page-aligned".into());
         }
+        let lens: Vec<(usize, usize)> = files.iter().map(|&(b, m)| (b, m.len())).collect();
         let mut weights = Vec::new();
-        for span in buffer_spans(units, max)? {
+        for (f, span) in file_spans(&lens, units, max)? {
+            let (file_base, mapped) = files[f];
             let (base, len) = (page_floor(span.start), wrapped_len(&span));
             // SAFETY: `base <= span.end <= mapped.len()`, so the pointer stays in the mapping.
             let ptr = NonNull::new(unsafe { mapped.as_ptr().add(base) } as *mut std::ffi::c_void)
@@ -642,8 +672,8 @@ impl Gpu {
             }
             .ok_or("could not wrap the model mapping as a Metal buffer")?;
             weights.push(WeightBuf {
-                base,
-                end: span.end,
+                base: file_base + base,
+                end: file_base + span.end,
                 buf,
             });
         }
@@ -1996,7 +2026,7 @@ impl Batch<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_GAP, buffer_spans};
+    use super::{MAX_GAP, buffer_spans, file_spans};
 
     #[test]
     fn buffer_spans_pack_units_in_file_order_up_to_the_cap() {
@@ -2021,5 +2051,18 @@ mod tests {
         );
         assert!(buffer_spans(std::slice::from_ref(&(0..3 * p)), 2 * p).is_err());
         assert!(buffer_spans(&[], p).unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_spans_stay_within_their_file_and_reject_units_across_files() {
+        let p = super::page_size();
+        // A second file that starts off a page boundary: its spans are within it.
+        let files = [(0, 2 * p), (2 * p + 100, 2 * p)];
+        let units = [0..p, p..2 * p, 2 * p + 100..2 * p + 200, 3 * p + 150..4 * p];
+        assert_eq!(
+            file_spans(&files, &units, usize::MAX).unwrap(),
+            vec![(0, 0..2 * p), (1, 0..2 * p - 100)]
+        );
+        assert!(file_spans(&files, std::slice::from_ref(&(p..2 * p + 200)), usize::MAX).is_err());
     }
 }

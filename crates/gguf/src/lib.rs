@@ -456,6 +456,16 @@ impl Gguf {
         self.bases.last().copied().unwrap_or(0) + self.maps.last().map_or(0, |m| m.len())
     }
 
+    /// Each file's mapping and where it starts in [`TensorInfo::offset`]'s terms: one for a
+    /// model in one file.
+    pub fn files(&self) -> Vec<(usize, &[u8])> {
+        self.bases
+            .iter()
+            .copied()
+            .zip(self.maps.iter().map(|m| &m[..]))
+            .collect()
+    }
+
     /// Whether the model is split into several files.
     pub fn is_split(&self) -> bool {
         self.maps.len() > 1

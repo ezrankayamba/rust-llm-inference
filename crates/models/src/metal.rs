@@ -1088,17 +1088,32 @@ fn span(weights: &[&Weight]) -> Range<usize> {
     start..end.max(start)
 }
 
-/// The file ranges the GPU wraps when the first `n` layers are offloaded: one per layer (so a
-/// stacked expert tensor is never split across buffers) and the output head with all of them.
+/// The file ranges the GPU wraps when the first `n` layers are offloaded: one per layer and
+/// file (so a stacked expert tensor is never split across buffers; a split model can have a
+/// layer's tensors in two files) and the output head with all of them.
 fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
-    // Matrices made at load are past the file's end, in a buffer of their own.
-    let file = model.gguf().mapped_bytes().len();
+    // Matrices made at load are past the files' end, in a buffer of their own.
+    let files: Vec<Range<usize>> = model
+        .gguf()
+        .files()
+        .iter()
+        .map(|&(b, m)| b..b + m.len())
+        .collect();
     let mut units: Vec<Range<usize>> = model.layers[..n]
         .iter()
-        .map(|l| {
-            let mut w = layer_weights(l);
-            w.retain(|w| w.offset < file);
-            span(&w)
+        .flat_map(|l| {
+            let w = layer_weights(l);
+            files
+                .iter()
+                .map(|f| {
+                    let inside: Vec<&Weight> = w
+                        .iter()
+                        .copied()
+                        .filter(|w| f.contains(&w.offset))
+                        .collect();
+                    span(&inside)
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     if n == model.cfg.n_layer {
@@ -1114,14 +1129,20 @@ const WORKING_SET_MARGIN: usize = 1 << 30;
 /// The most leading layers whose weights fit Metal's recommended working set (less
 /// [`WORKING_SET_MARGIN`]) in buffers of at most `maxBufferLength`, or `None` without a device.
 pub fn fitting_layers(model: &Model) -> Option<usize> {
-    use rli_core::metal::{buffer_spans, max_buffer_len, working_set_len, wrapped_len};
+    use rli_core::metal::{file_spans, max_buffer_len, working_set_len, wrapped_len};
     let (max, budget) = (
         max_buffer_len()?,
         working_set_len()?.saturating_sub(WORKING_SET_MARGIN),
     );
+    let files: Vec<(usize, usize)> = model
+        .gguf()
+        .files()
+        .iter()
+        .map(|&(b, m)| (b, m.len()))
+        .collect();
     let fits = |n| {
-        buffer_spans(&offload_units(model, n), max)
-            .is_ok_and(|spans| spans.iter().map(wrapped_len).sum::<usize>() <= budget)
+        file_spans(&files, &offload_units(model, n), max)
+            .is_ok_and(|spans| spans.iter().map(|(_, s)| wrapped_len(s)).sum::<usize>() <= budget)
     };
     Some(
         (0..=model.cfg.n_layer)
@@ -1152,16 +1173,13 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
     let covers_all = n == c.n_layer;
     let weights = offloaded_weights(model, n);
     let units = offload_units(model, n);
-    let mapped = model.gguf().mapped_bytes();
-    // SAFETY: the GPU views the model's own mapping, and `Model` drops its accelerator before
-    // the mapping (field order), so the view never outlives it.
-    let mut gpu = match cap {
-        None => unsafe { Gpu::new(mapped, &units) },
-        Some(max) => unsafe { Gpu::new_capped(mapped, &units, max) },
-    }
-    .map_err(BackendError)?;
-    if weights.iter().any(|w| w.offset >= mapped.len()) {
-        gpu.add_owned(mapped.len(), &model.owned);
+    let data_len = model.gguf().data_len();
+    // SAFETY: the GPU views the model's own mappings, and `Model` drops its accelerator before
+    // them (field order), so the views never outlive them.
+    let mut gpu =
+        unsafe { Gpu::new_files(&model.gguf().files(), &units, cap) }.map_err(BackendError)?;
+    if weights.iter().any(|w| w.offset >= data_len) {
+        gpu.add_owned(data_len, &model.owned);
     }
     for w in weights.iter().filter(|w| w.ty == GgmlType::NVFP4) {
         gpu.set_scale(w.offset, w.scale);
