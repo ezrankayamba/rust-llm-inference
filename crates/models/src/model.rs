@@ -108,6 +108,10 @@ pub trait Accelerator: Send + Sync {
     ) -> bool {
         unreachable!("{} does not run Qwen4", self.name())
     }
+    /// Qwen4: keeps a copy of the recurrent state it has taken in, as the CPU's state does
+    /// (`qwen4::State`). A later [`Accelerator::forward_streams`] that starts before what the
+    /// state has taken in starts at such a checkpoint: the one the CPU's state went back to.
+    fn checkpoint(&self, _state: &mut (dyn Any + Send)) {}
 }
 
 /// The byte strides between consecutive experts' gate, up and down matrices, if every expert

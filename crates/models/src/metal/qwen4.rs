@@ -5,12 +5,14 @@
 //!
 //! An attention layer with an indexer keeps its keys (each position's, and each complete
 //! block's, pooled) on the GPU too; past `top_k` positions each query attends to the blocks
-//! they pick, as on the CPU. The state can't go back to a checkpoint yet: a pass must start
-//! where the last one ended.
+//! they pick, as on the CPU. The recurrent state is copied whenever the CPU's state takes a
+//! checkpoint, and a pass that starts before what the state has taken in starts from the copy
+//! at its position (what is indexed by position, the KV cache and the indexer's keys, is
+//! simply written again).
 
 use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes, mm};
 use crate::config::Qwen4 as Config4;
-use crate::model::qwen4::{HcMix, Mixer, Weights};
+use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
 use crate::model::{Ffn, Model, Weight};
 use rli_core::metal::{
     At, AttnParams, Batch, BatchAttnParams, Blocks, DeltaShape, Gpu, GpuBuf, Heads, RopeArgs,
@@ -148,9 +150,57 @@ pub(super) struct State4 {
     ple_tail: Option<GpuBuf>,
     /// Positions taken in.
     done: usize,
+    /// Copies of the recurrent buffers (`recurrent`'s order) at earlier positions, oldest first.
+    checkpoints: Vec<(usize, Vec<Vec<f32>>)>,
 }
 
 impl State4 {
+    /// The buffers a checkpoint copies: each DeltaNet layer's state and conv tail, and the
+    /// n-gram conv's tail.
+    fn recurrent(&self) -> impl Iterator<Item = &GpuBuf> {
+        let delta = self.delta.iter().flatten().flat_map(|(s, t)| [s, t]);
+        delta.chain(&self.ple_tail)
+    }
+
+    /// Copies the recurrent state at `done`, keeping the latest [`CHECKPOINTS`], as
+    /// `qwen4::State::checkpoint` does.
+    pub(super) fn checkpoint(&mut self) {
+        if self.checkpoints.last().is_some_and(|c| c.0 == self.done) {
+            return;
+        }
+        if self.checkpoints.len() == CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        // SAFETY: every pass waits for the GPU, so none is in flight between calls.
+        let copy = self.recurrent().map(|b| unsafe { b.as_slice() }.to_vec());
+        self.checkpoints.push((self.done, copy.collect()));
+    }
+
+    /// Goes back to the checkpoint at `pos` (or to the start), the one the CPU's state went
+    /// back to, dropping those after it.
+    fn rewind(&mut self, pos: usize) {
+        assert!(
+            pos < self.done,
+            "a pass at {pos} past the {} taken in",
+            self.done
+        );
+        self.checkpoints.retain(|c| c.0 <= pos);
+        let saved = match self.checkpoints.last() {
+            Some((at, saved)) if *at == pos => Some(saved.clone()),
+            None if pos == 0 => None,
+            _ => panic!("no checkpoint of Qwen4's state on Metal at {pos}"),
+        };
+        for (i, b) in self.recurrent().enumerate() {
+            // SAFETY: as in `checkpoint`.
+            let to = unsafe { b.as_mut_slice() };
+            match &saved {
+                Some(s) => to.copy_from_slice(&s[i]),
+                None => to.fill(0.0),
+            }
+        }
+        self.done = pos;
+    }
+
     /// Makes room for the indexer's keys at positions `0..need` and, for `n` queries that pick
     /// blocks, their scores, keeping what is there.
     fn reserve(&mut self, m: &Metal, q: &Config4, need: usize, n: usize) {
@@ -211,6 +261,7 @@ pub(super) fn new_state(m: &Metal, max_ctx: usize) -> State4 {
         scores: None,
         ple_tail: ple_tail.map(|p| m.gpu.alloc(p.tail)),
         done: 0,
+        checkpoints: Vec::new(),
     }
 }
 
@@ -300,10 +351,9 @@ pub(super) fn forward(
     let st: &mut State4 = state
         .downcast_mut()
         .expect("state created by this accelerator");
-    assert_eq!(
-        pos, st.done,
-        "Qwen4's state on Metal can't go back to a checkpoint yet"
-    );
+    if pos != st.done {
+        st.rewind(pos);
+    }
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
     let n = xs.len() / (q.hc * c.n_embd);

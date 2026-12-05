@@ -27,7 +27,7 @@ use std::ops::Range;
 const CHECKPOINT_EVERY: usize = 512;
 /// Checkpoints a session keeps, the latest ones (each a copy of every DeltaNet layer's state:
 /// 63 MB for Qwen4-35B-A3B).
-const CHECKPOINTS: usize = 4;
+pub(crate) const CHECKPOINTS: usize = 4;
 
 /// A hyper-connection: the streams' norm, the low-rank map down (its last `hc` rows, where it
 /// has them, are each stream's output weight) and back up to a weight per stream and value.
@@ -462,6 +462,9 @@ impl Model {
             || st.checkpoints.last().map_or(0, |c| c.pos) + CHECKPOINT_EVERY <= st.done
         {
             st.checkpoint();
+            if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
+                a.checkpoint(state.as_mut());
+            }
         }
         sess.tokens.extend_from_slice(tokens);
         if rows == 0 {

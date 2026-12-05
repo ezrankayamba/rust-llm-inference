@@ -75,26 +75,19 @@ pub fn attach_capped(
     crate::metal::attach_capped(model, layers, max_buffer)
 }
 
-/// Metal [`attach`] for an architecture it refuses while its GPU support is incomplete
-/// (Qwen4), so tests can check the part that runs.
-#[cfg(all(feature = "metal", target_os = "macos"))]
-#[doc(hidden)]
-pub fn attach_incomplete(model: &mut Model, layers: usize) -> Result<(), BackendError> {
-    crate::metal::attach(model, layers)
-}
-
 /// Offloads the first `layers` layers' matvecs to the GPU backend of this build.
 #[allow(unused_variables)]
 pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     if layers == 0 {
         return Ok(());
     }
-    // Spark's sliding windows, per-layer rotations, head gates and GeGLU, and Qwen4's
-    // streams, DeltaNet and indexer have no GPU kernels yet.
-    if matches!(
-        model.cfg.arch,
-        crate::config::Arch::Spark2_5 | crate::config::Arch::Qwen4
-    ) {
+    // Spark's sliding windows, per-layer rotations, head gates and GeGLU, and (on CUDA)
+    // Qwen4's streams, DeltaNet and indexer have no GPU kernels yet.
+    let metal = cfg!(all(feature = "metal", target_os = "macos"));
+    let arch = &model.cfg.arch;
+    if matches!(arch, crate::config::Arch::Spark2_5)
+        || (!metal && matches!(arch, crate::config::Arch::Qwen4))
+    {
         return Err(BackendError(format!(
             "{} has no GPU kernels yet",
             model.cfg.arch_name

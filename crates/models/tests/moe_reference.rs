@@ -102,27 +102,42 @@ fn qwen4_matches_reference_logits() {
 
 /// A session truncated below what its recurrent state has taken in goes back to a checkpoint
 /// (one is taken after each pass of several tokens) or to the start, and runs the tokens after
-/// it again on the next pass.
+/// it again on the next pass; then again, from the checkpoints the replay left. On the CPU and,
+/// with Metal, with every layer and the DeltaNet layers alone offloaded (the attention layer
+/// is sparse by then, so the indexer's blocks are pooled again too).
 #[test]
 fn qwen4_session_rewinds_its_recurrent_state() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-    let mut engine = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture model");
-    engine.model.precise = true;
-    let tokens = engine
-        .tokenizer
-        .encode(PROMPT, engine.tokenizer.add_bos, true);
-    let kv_dim = engine.model.cfg.kv_dim();
-    // Back to the checkpoint at 12 (replaying 12..15), and back past every checkpoint.
-    for cut in [15, 5] {
-        let mut sess = engine.new_session(256);
-        engine.model.forward_batch(&mut sess, &tokens[..12], false);
-        for &t in &tokens[12..20] {
-            engine.model.forward(&mut sess, t, false);
+    let offloads: &[usize] = if cfg!(all(feature = "metal", target_os = "macos")) {
+        &[0, 3, 4]
+    } else {
+        &[0]
+    };
+    for &layers in offloads {
+        let mut engine = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
+        engine.model.precise = true;
+        rli_models::backend::attach(&mut engine.model, layers).expect("attach");
+        let tokens = engine
+            .tokenizer
+            .encode(PROMPT, engine.tokenizer.add_bos, true);
+        let kv_dim = engine.model.cfg.kv_dim();
+        // Back to the checkpoint at 16, at 12 (replaying 12..15), and past every checkpoint.
+        for cut in [18, 15, 5] {
+            let mut sess = engine.new_session(256);
+            engine.model.forward_batch(&mut sess, &tokens[..12], false);
+            engine
+                .model
+                .forward_batch(&mut sess, &tokens[12..16], false);
+            for &t in &tokens[16..20] {
+                engine.model.forward(&mut sess, t, false);
+            }
+            for cut in [cut, 14] {
+                sess.truncate(cut, kv_dim);
+                assert_eq!(sess.len(), cut);
+                let logits = engine.model.forward_batch(&mut sess, &tokens[cut..], true);
+                assert_matches_reference("tiny_qwen4", &logits.expect("logits"));
+            }
         }
-        sess.truncate(cut, kv_dim);
-        assert_eq!(sess.len(), cut);
-        let logits = engine.model.forward_batch(&mut sess, &tokens[cut..], true);
-        assert_matches_reference("tiny_qwen4", &logits.expect("logits"));
     }
 }
 
@@ -139,7 +154,7 @@ fn qwen4_on_metal_matches_the_cpu() {
     let load = |layers: usize| {
         let mut engine = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
         engine.model.precise = true;
-        rli_models::backend::attach_incomplete(&mut engine.model, layers).expect("attach");
+        rli_models::backend::attach(&mut engine.model, layers).expect("attach");
         engine
     };
     // Passes of `split` tokens; 0 is a token at a time.

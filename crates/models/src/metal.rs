@@ -977,6 +977,13 @@ impl Accelerator for Metal {
         qwen4::forward(self, model, state, xs, ple, pos, logits)
     }
 
+    fn checkpoint(&self, state: &mut (dyn Any + Send)) {
+        let st: &mut qwen4::State4 = state
+            .downcast_mut()
+            .expect("state created by this accelerator");
+        st.checkpoint();
+    }
+
     fn forward(
         &self,
         model: &Model,
