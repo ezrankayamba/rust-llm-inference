@@ -1235,11 +1235,19 @@ const WORKING_SET_MARGIN: usize = 1 << 30;
 
 /// The most leading layers whose weights fit Metal's recommended working set (less
 /// [`WORKING_SET_MARGIN`]) in buffers of at most `maxBufferLength`, or `None` without a device.
+/// When the model's weights are more than the working set itself, the CPU's layers can't all
+/// stay in memory beside the GPU's, so half the weights left to the CPU count against the
+/// budget too (a MoE layer's tokens keep touching about half its experts). Without that,
+/// Qwen4-35B-A3B (21 GB) took 35 of 40 layers on a 24 GB Mac and decoded at 1.7 tok/s, its CPU
+/// layers paging in 23 GB per 64 tokens; 29 layers decode at 9.3, 28 at 10.6, the CPU alone at
+/// 4.1. A model within the working set keeps its CPU layers cached: Qwen3-30B-A3B (18.5 GB)
+/// decodes at 34.8 tok/s with the 47 layers that fit, 29.4 with 46.
 pub fn fitting_layers(model: &Model) -> Option<usize> {
     use rli_core::metal::{file_spans, max_buffer_len, working_set_len, wrapped_len};
+    let working_set = working_set_len()?;
     let (max, budget) = (
         max_buffer_len()?,
-        working_set_len()?.saturating_sub(WORKING_SET_MARGIN),
+        working_set.saturating_sub(WORKING_SET_MARGIN),
     );
     let files: Vec<(usize, usize)> = model
         .gguf()
@@ -1247,9 +1255,23 @@ pub fn fitting_layers(model: &Model) -> Option<usize> {
         .iter()
         .map(|&(b, m)| (b, m.len()))
         .collect();
+    let bytes = |w: &Weight| w.rows * w.ty.row_bytes(w.cols);
+    let cpu = |n: usize| -> usize {
+        let layers = all_layer_weights(model).into_iter().skip(n).flatten();
+        layers.chain(head_weights(model)).map(bytes).sum()
+    };
+    let spills = cpu(0) > working_set;
+    let cpu = |n: usize| {
+        if spills && n < model.cfg.n_layer {
+            cpu(n)
+        } else {
+            0
+        }
+    };
     let fits = |n| {
-        file_spans(&files, &offload_units(model, n), max)
-            .is_ok_and(|spans| spans.iter().map(|(_, s)| wrapped_len(s)).sum::<usize>() <= budget)
+        file_spans(&files, &offload_units(model, n), max).is_ok_and(|spans| {
+            spans.iter().map(|(_, s)| wrapped_len(s)).sum::<usize>() + cpu(n) / 2 <= budget
+        })
     };
     Some(
         (0..=model.cfg.n_layer)
