@@ -517,7 +517,9 @@ Design points that span files:
 `rli` and `rli-server` enable `metal` by default (a no-op off macOS), and offload every layer
 unless `--gpu-layers N` says otherwise (`0` = CPU only). Without the flag, a model larger than
 Metal's recommended working set (19.1 GB here, less a 1 GB margin) offloads as many leading
-layers as fit, and a GPU that can't take the model at
+layers as fit, with half the weights left to the CPU counted against it too when the whole model
+exceeds the working set (else the CPU's layers page from disk: Qwen4-35B-A3B on 35 layers
+decoded at 1.7 tok/s, on 29 at 9.3; `fitting_layers`), and a GPU that can't take the model at
 all (no device or driver, unsupported quant, not enough VRAM) falls back to the CPU; both warn.
 With the flag, either is an error (`rli_models::backend::attach_default`).
 

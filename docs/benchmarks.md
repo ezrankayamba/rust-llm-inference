@@ -3,6 +3,49 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-05: Qwen4-35B-A3B on Metal, first support (M4, 24 GB)
+
+Qwen4-35B-A3B Q4_K_M (three files, 21 GB of weights plus the
+11.5 GB n-gram table, of which a token reads 16 rows) at 9b0a578; llama.cpp at 74e7f44 (its Qwen4
+support), Metal on, BLAS and Accelerate off. The model is larger than Metal's working set here
+(19.1 GB), so both offload 29 of 40 layers and run the rest on the CPU. `bench <model> --pp 512
+--tg 128 --reps 3 --gpu-layers 29` and `llama-bench -m <model> -p 512 -n 128 -ngl 29 -r 3`,
+alternated twice with 45 s rests, tok/s; peak memory footprint from `/usr/bin/time -l` (the mapped
+weights are not in it):
+
+| | rli | llama.cpp |
+|---|---:|---:|
+| pp512 | 16.3 ± 1.1, 16.6 ± 0.6 | 24.8 ± 6.2, 35.1 ± 8.9 |
+| tg128 | 7.7 ± 0.7, 7.1 ± 1.2 | 5.6 ± 1.1, 6.9 ± 2.0 |
+| peak memory footprint | 0.64 GB | 6.4 GB |
+
+Decode is ahead; prompts are 1.5-2.1x behind (our CPU alone: pp512 10.0 ± 3.9). Both swing
+with memory pressure on a model that doesn't fit, and this Mac had other apps open.
+
+**How many layers.** Decode by GPU layers, 64 tokens warm, and what the run paged in from disk:
+24 layers 9.9 tok/s (1.7 GB), 26 9.8 (1.7 GB), 28 10.6 (1.2 GB), 29 9.3 (1.9 GB), 30 8.1
+(3.3 GB), 32 2.9 (12.8 GB), 35 1.7 (23.1 GB); the CPU alone 4.1. The GPU holds its layers'
+every expert resident (0.51 GB a layer), the CPU's layers only those tokens pick, from the page
+cache; past about 28 layers that cache is too small and the CPU's experts are read from disk
+again and again. The fit used to fill the working set (35 layers); it now counts half the
+CPU's weights against it when the model exceeds it (29). Qwen3-30B-A3B (within the working
+set) keeps 47 of 48: 34.8 tok/s, 46 layers 29.4, and all 48 39.1, which the 1 GB margin keeps
+it from by default.
+
+**Accuracy.** `dump_logits --precise` on a 29-token prompt against `ref_forward_qwen4.py`: CPU
+2.0e-5, Metal (28 layers) 4.0e-5 batched and 1e-5 token by token, top 5 the same.
+`eval_quant --tokens 256` on README text: CPU int8 KL mean 0.0119, max 0.38, top-1 96.5%,
+perplexity +0.22%; Metal (28 layers) decode KL 0.0006, top-1 100%; prompts (`--batch`) KL
+0.0028, top-1 98.4%, perplexity +1.3%. Without `--precise`, llama.cpp's CPU is 1.78 from the f32
+reference on that prompt (its top two swapped), our CPU 1.55, our Metal 1.16. Qwen4 amplifies
+rounding: at 1959 and 4585 tokens Metal's batched prompts land 0.63 and 0.28 from the CPU
+under `--precise` (top 5 the same), where Qwen3-30B-A3B lands 0.045 at 1933. The 32- and
+64-token f32 matmul tiles round about 10x more than matvecs (2e-6 of the largest output
+against 3e-7, every weight type); with the Q8_0 matmuls run as matvecs, a 223-token prompt on 4
+GPU layers went from 9e-4 to 1.1e-4,
+and the gap comes and goes with prompt length, as flipped near-ties do. The tiny fixture with a
+longer context stays within 2e-5 of the CPU up to 7904 tokens, batched and token by token.
+
 ## 2026-11-28: thread scaling on x86 (Xeon Platinum 8562Y+, VMware VM)
 
 The first x86 thread scaling: CI runners have 2 vCPUs. A UAT VM with 8 vCPUs (one thread a core
