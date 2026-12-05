@@ -19,6 +19,8 @@ use rli_core::cuda::{
 use std::any::Any;
 use std::sync::Mutex;
 
+mod qwen4;
+
 /// Prompt tokens per batched pass. A matrix is decoded once per pass, whatever the tokens:
 /// 512 against 256 took prompts from 12.4k to 14.1k tok/s on Llama-3.2-1B, 2720 to 3540 on
 /// Mistral-7B and 3115 to 3940 on Qwen3-30B-A3B (A100).
@@ -90,11 +92,12 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// `max_ff`: the widest feed-forward activation; `max_w`: the most weights in a matrix.
+    /// `max_ff`: the widest feed-forward activation; `max_w`: the most weights in a matrix;
+    /// `max_in`: the most columns of a matrix past the usual ones (Qwen4's stream mixes).
     fn new(
         gpu: &Gpu,
         c: &crate::config::Config,
-        (max_ff, max_w): (usize, usize),
+        (max_ff, max_w, max_in): (usize, usize, usize),
         logits: usize,
         n: usize,
     ) -> Self {
@@ -102,6 +105,7 @@ impl Scratch {
         // followed by the shared expert's, one row per token.
         let k = c.n_expert_used;
         let (gemm, half) = (n >= GEMM_MIN_TOKENS, n >= MMQ_MIN_TOKENS);
+        let wide = c.n_embd.max(c.q_dim()).max(k.max(1) * max_ff).max(max_in);
         let heads = match c.mla {
             Some(m) if n >= MLA_HEAD_MATMUL => n * c.n_head * m.kv_lora.max(m.nope).max(m.v_head),
             _ => 1,
@@ -121,17 +125,9 @@ impl Scratch {
             perm: gpu.alloc_ids(n * k),
             starts: gpu.alloc_ids(c.n_expert + 1),
             route_w: gpu.alloc(n * (k + 1)),
-            xq: gpu.alloc_q((n * c.n_embd.max(c.q_dim()).max(k.max(1) * max_ff)).max(heads)),
-            xf: gpu.alloc_q(if half {
-                n * c.n_embd.max(c.q_dim()).max(k.max(1) * max_ff)
-            } else {
-                0
-            }),
-            xh: gpu.alloc_half(if half {
-                n * c.n_embd.max(c.q_dim()).max(k.max(1) * max_ff)
-            } else {
-                0
-            }),
+            xq: gpu.alloc_q((n * wide).max(heads)),
+            xf: gpu.alloc_q(if half { n * wide } else { 0 }),
+            xh: gpu.alloc_half(if half { n * wide } else { 0 }),
             wh: gpu.alloc_half(if gemm { max_w } else { 0 }),
             logits: gpu.alloc(logits),
             pos: gpu.alloc_ids(1),
@@ -177,8 +173,9 @@ struct Cuda {
     covers_all: bool,
     /// No offloaded layer is routed on the CPU, so prompts can run as batches.
     batchable: bool,
-    /// The widest feed-forward activation and the largest matrix, for [`Scratch::new`].
-    sizes: (usize, usize),
+    /// The widest feed-forward activation, the largest matrix and the widest unusual matrix
+    /// input, for [`Scratch::new`].
+    sizes: (usize, usize, usize),
     kv_dim: usize,
     n_head: usize,
     /// What attention runs over: the cache row for latent attention.
@@ -189,6 +186,8 @@ struct Cuda {
     scratch: Mutex<Scratch>,
     /// Scratch for [`BATCH_CHUNK`] tokens, allocated by the first batched prompt.
     batch: Mutex<Option<Scratch>>,
+    /// Qwen4's layers, which are its own (`model::qwen4`): `layers` is empty then.
+    q4: Option<qwen4::Q4Gpu>,
 }
 
 fn experts_of(f: &Ffn) -> Vec<&Expert> {
@@ -1243,7 +1242,9 @@ impl Accelerator for Cuda {
     }
 
     fn layers(&self) -> usize {
-        self.layers.len()
+        self.q4
+            .as_ref()
+            .map_or(self.layers.len(), qwen4::Q4Gpu::len)
     }
 
     fn prompt_slice(&self) -> usize {
@@ -1255,6 +1256,9 @@ impl Accelerator for Cuda {
     }
 
     fn new_state(&self, max_ctx: usize) -> Box<dyn Any + Send> {
+        if self.q4.is_some() {
+            return Box::new(qwen4::new_state(self, max_ctx));
+        }
         let n = self.layers.len();
         Box::new(Kv {
             k: (0..n)
@@ -1274,6 +1278,18 @@ impl Accelerator for Cuda {
             )),
             max_ctx,
         })
+    }
+
+    fn forward_streams(
+        &self,
+        model: &Model,
+        state: &mut (dyn Any + Send),
+        xs: &mut [f32],
+        ple: Option<&[f32]>,
+        pos: usize,
+        logits: Option<&mut [f32]>,
+    ) -> bool {
+        qwen4::forward(self, model, state, xs, ple, pos, logits)
     }
 
     fn forward(
@@ -1350,7 +1366,13 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     let n = layers.min(c.n_layer);
     let covers_all = n == c.n_layer;
     let mut weights: Vec<&Weight> = Vec::new();
-    for layer in &model.layers[..n] {
+    if let Some(w) = model.qwen4.as_deref() {
+        weights.extend(qwen4::layer_weights(w).into_iter().take(n).flatten());
+        if covers_all {
+            weights.extend(qwen4::head_weights(w));
+        }
+    }
+    for layer in model.layers.iter().take(n) {
         weights.extend([&layer.wq, &layer.wk, &layer.wv, &layer.wo]);
         if let Some(a) = &layer.mla {
             weights.extend(a.q_a.as_ref().map(|(w, _)| w));
@@ -1385,7 +1407,7 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     let mut ranges: Vec<(usize, usize)> = weights.iter().map(|w| (w.offset, w.n_bytes())).collect();
     // Latent attention's heads run as one id matvec, which reads them at their stride: `v_b`'s
     // are views into `attn_kv_b` with `k`'s rows between them, uploaded with those.
-    for a in model.layers[..n].iter().filter_map(|l| l.mla.as_ref()) {
+    for a in model.layers.iter().take(n).filter_map(|l| l.mla.as_ref()) {
         for heads in [&a.k_b, &a.v_b] {
             if let (Some(first), Some(last)) = (heads.first(), heads.last()) {
                 ranges.push((first.offset, last.offset + last.n_bytes() - first.offset));
@@ -1400,15 +1422,21 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         gpu.set_scale(w.offset, w.scale);
     }
     // The widest feed-forward activation among the offloaded layers' experts.
-    let max_ff = model.layers[..n]
+    let ffns: Vec<&Ffn> = match model.qwen4.as_deref() {
+        Some(w) => qwen4::ffns(w, n).collect(),
+        None => model.layers[..n].iter().map(|l| &l.ffn).collect(),
+    };
+    let max_ff = ffns
         .iter()
-        .flat_map(|l| experts_of(&l.ffn))
+        .flat_map(|f| experts_of(f))
         .map(|e| e.gate.rows)
         .max()
         .unwrap_or(0);
     let opt = |v: &Option<Vec<f32>>| v.as_ref().map(|v| gpu.upload(v));
-    let gpu_layers: Vec<GpuLayer> = model.layers[..n]
+    let gpu_layers: Vec<GpuLayer> = model
+        .layers
         .iter()
+        .take(n)
         .map(|l| GpuLayer {
             attn_norm: gpu.upload(&l.attn_norm),
             ffn_norm: gpu.upload(&l.ffn_norm),
@@ -1445,9 +1473,21 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         })
         .collect();
     let logits = if covers_all { model.output.rows } else { 0 };
-    // The largest matrix a prompt's GEMM writes out as f16.
-    let max_w = model.layers[..n]
+    // The largest matrix a prompt's GEMM writes out as f16 (Qwen4's: any but the output).
+    let q4_max = |f: fn(&Weight) -> usize| match model.qwen4 {
+        Some(_) => weights
+            .iter()
+            .filter(|w| !std::ptr::eq(**w, &model.output))
+            .map(|w| f(w))
+            .max()
+            .unwrap_or(0),
+        None => 0,
+    };
+    let max_in = q4_max(|w| w.cols);
+    let max_w = model
+        .layers
         .iter()
+        .take(n)
         .flat_map(|l| {
             let e = experts_of(&l.ffn).into_iter();
             [&l.wq, &l.wk, &l.wv, &l.wo]
@@ -1456,9 +1496,12 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         })
         .map(|w| w.rows * w.cols)
         .max()
-        .unwrap_or(0);
-    if let Some(l) = model.layers[..n]
+        .unwrap_or(0)
+        .max(q4_max(|w| w.rows * w.cols));
+    if let Some(l) = model
+        .layers
         .iter()
+        .take(n)
         .zip(&gpu_layers)
         .position(|(l, g)| l.mla.is_some() && g.head_strides.is_none())
     {
@@ -1466,18 +1509,29 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
             "layer {l}'s latent attention heads are not evenly spaced matrices with CUDA id kernels"
         )));
     }
-    let scratch = Scratch::new(&gpu, &c, (max_ff, max_w), logits, 1);
-    let batchable = model.layers[..n]
+    let scratch = Scratch::new(&gpu, &c, (max_ff, max_w, max_in), logits, 1);
+    let q4 = match model.qwen4 {
+        Some(_) => Some(qwen4::attach(&gpu, model, n)?),
+        None => None,
+    };
+    let batchable = model
+        .layers
         .iter()
+        .take(n)
         .zip(&gpu_layers)
         .all(|(l, g)| matches!(l.ffn, Ffn::Dense(_)) || g.expert_strides.is_some());
     let accel = Cuda {
-        output_norm: gpu.upload(&model.output_norm),
+        q4,
+        // Qwen4 has none: its output head mixes the streams.
+        output_norm: match model.output_norm.is_empty() {
+            true => gpu.alloc(1),
+            false => gpu.upload(&model.output_norm),
+        },
         rope_freqs: opt(&model.rope_freqs),
         layers: gpu_layers,
         covers_all,
         batchable,
-        sizes: (max_ff, max_w),
+        sizes: (max_ff, max_w, max_in),
         kv_dim: c.kv_dim(),
         n_head: c.n_head,
         head_dim: c.mla.map_or(c.head_dim, |m| m.kv_lora + m.rope),

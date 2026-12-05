@@ -75,6 +75,14 @@ pub fn attach_capped(
     crate::metal::attach_capped(model, layers, max_buffer)
 }
 
+/// [`attach`] for Qwen4 on CUDA, which `attach` refuses while its sparse attention and
+/// rewinding have no CUDA kernels: for the tests of what has.
+#[doc(hidden)]
+#[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+pub fn attach_incomplete(model: &mut Model, layers: usize) -> Result<(), BackendError> {
+    crate::cuda::attach(model, layers)
+}
+
 /// Offloads the first `layers` layers' matvecs to the GPU backend of this build.
 #[allow(unused_variables)]
 pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {

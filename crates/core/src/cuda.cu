@@ -3979,4 +3979,163 @@ extern "C" __global__ void matmul_f32_tiled(const uchar* w, ulong w_off, const f
         if (r < rows && t < n_tok) atomicAdd(y + (ulong)t * rows + r, a[j]);
     }
 }
+
+// ---- Qwen4: residual streams (hyper-connections), gated DeltaNet, the n-gram embedding ----
+
+// rmsnorm, row r taking weight row r % period (Qwen4's residual streams each have their own).
+extern "C" __global__ void rmsnorm_periodic(const float* x, ulong x_off, float* out,
+                                            ulong out_off, const float* w, uint n, float eps,
+                                            uint period) {
+    __shared__ float red[32];
+    const float* xr = x + x_off + (ulong)blockIdx.x * n;
+    float* o = out + out_off + (ulong)blockIdx.x * n;
+    const float* wr = w + (ulong)(blockIdx.x % period) * n;
+    float s = 0;
+    for (uint i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
+    s = block_sum(s, red);
+    float scale = rsqrtf(s / (float)n + eps);
+    for (uint i = threadIdx.x; i < n; i += blockDim.x) o[i] = xr[i] * scale * wr[i];
+}
+
+__device__ inline float sigmoidf(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+// act[t][r] = silu(lo[t][r] inv) for the rank values of rows `stride` apart: the low-rank part
+// of a hyper-connection's map down (its last hc values per row are the streams' weights).
+extern "C" __global__ void hc_silu(const float* lo, ulong lo_off, float* act, ulong act_off,
+                                   uint n, uint rank, uint stride, float inv) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * rank) return;
+    float v = lo[lo_off + (ulong)(i / rank) * stride + i % rank] * inv;
+    act[act_off + i] = v * sigmoidf(v);
+}
+
+// The streams mixed into one input: h[t][j] = inv sum_s xn[t][s][j] sigmoid(g[t][s][j]). Also
+// zeroes zero[t][j], the block's output row, which the MoE adds into.
+extern "C" __global__ void hc_merge(const float* xn, ulong xn_off, const float* g, ulong g_off,
+                                    float* h, ulong h_off, float* zero, ulong z_off, uint n,
+                                    uint d, uint hc, float inv) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * d) return;
+    ulong base = (ulong)(i / d) * hc * d + i % d;
+    float s = 0;
+    for (uint k = 0; k < hc; k++) s += xn[xn_off + base + k * d] * sigmoidf(g[g_off + base + k * d]);
+    h[h_off + i] = s * inv;
+    zero[z_off + i] = 0.0f;
+}
+
+// The block's output into each stream by its weight: x[t][s][j] += 2 sigmoid(lo[t][rank + s]
+// inv) out[t][j].
+extern "C" __global__ void hc_combine(float* x, ulong x_off, const float* out, ulong out_off,
+                                      const float* lo, ulong lo_off, uint n, uint d, uint hc,
+                                      uint rank, uint stride, float inv) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * hc * d) return;
+    uint r = i / d, s = r % hc, t = r / hc;
+    float w = lo[lo_off + (ulong)t * stride + rank + s] * inv;
+    x[x_off + i] += 2.0f * sigmoidf(w) * out[out_off + (ulong)t * d + i % d];
+}
+
+// Depthwise causal conv and silu over n tokens, a thread per channel taking them in order:
+// out[t][c] = silu(sum_k w[c][k] in(t + k dil)), in(i) being tail row i below keep =
+// (taps - 1) dil, else input row i - keep (rows in_stride apart). The tail then keeps the last
+// keep inputs, for the next pass.
+extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ulong out_off,
+                                     float* tail, const float* w, uint n, uint ch, uint taps,
+                                     uint dil, uint in_stride) {
+    uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    uint keep = (taps - 1) * dil;
+    const float* xc = x + x_off + c;
+    const float* wc = w + (ulong)c * taps;
+    for (uint t = 0; t < n; t++) {
+        float s = 0;
+        for (uint k = 0; k < taps; k++) {
+            uint i = t + k * dil;
+            s += wc[k] * (i < keep ? tail[(ulong)i * ch + c] : xc[(ulong)(i - keep) * in_stride]);
+        }
+        out[out_off + (ulong)t * ch + c] = s * sigmoidf(s);
+    }
+    // Row r of the new tail is input n + r of tail ++ x, which no earlier row overwrote.
+    for (uint r = 0; r < keep; r++) {
+        uint i = n + r;
+        tail[(ulong)r * ch + c] = i < keep ? tail[(ulong)i * ch + c] : xc[(ulong)(i - keep) * in_stride];
+    }
+}
+
+// Gated DeltaNet, a block per value head h and a thread per state column j (dk rounded up to
+// a warp; the threads past dk only take part in the sums), over n tokens in order. Per token: q and k (key head h % n_k) scaled to unit
+// length; S = decay S; delta = (v - k^T S) beta; S += k delta^T; o = q^T S / sqrt(dk), computed
+// from the old S as decay q^T S + (q . k) delta; then o is RMS-normed over the head, times
+// norm and sigmoid(z). beta = sigmoid(ba[t][h]), decay = exp(softplus(ba[t][n_v + h] +
+// dt_bias[h]) a[h]).
+extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const float* z,
+                                     ulong z_off, const float* ba, ulong ba_off,
+                                     const float* dt_bias, const float* a, const float* norm,
+                                     float* S, float* o, ulong o_off, uint n, uint dk, uint n_k,
+                                     uint n_v, uint ch, uint zstride, float eps, float scale) {
+    __shared__ float red[32];
+    __shared__ float kq[2 * 256];
+    uint h = blockIdx.x, j = threadIdx.x, kh = h % n_k;
+    bool on = j < dk;
+    float* Sh = S + (ulong)h * dk * dk;
+    for (uint t = 0; t < n; t++) {
+        const float* row = qkv + qkv_off + (ulong)t * ch;
+        float qv = on ? row[kh * dk + j] : 0.0f;
+        float kv = on ? row[(n_k + kh) * dk + j] : 0.0f;
+        float vv = on ? row[2 * n_k * dk + h * dk + j] : 0.0f;
+        qv *= rsqrtf(block_sum(qv * qv, red) + eps);
+        kv *= rsqrtf(block_sum(kv * kv, red) + eps);
+        float qk = block_sum(qv * kv, red);
+        if (on) {
+            kq[j] = kv;
+            kq[dk + j] = qv;
+        }
+        __syncthreads();
+        const float* bt = ba + ba_off + (ulong)t * 2 * n_v;
+        float beta = sigmoidf(bt[h]);
+        float al = bt[n_v + h] + dt_bias[h];
+        float decay = expf((al > 20.0f ? al : logf(1.0f + expf(al))) * a[h]);
+        float ks = 0, qs = 0;
+        for (uint i = 0; on && i < dk; i++) {
+            float sv = Sh[(ulong)i * dk + j];
+            ks += kq[i] * sv;
+            qs += kq[dk + i] * sv;
+        }
+        float delta = (vv - decay * ks) * beta;
+        float out = on ? (decay * qs + qk * delta) * scale : 0.0f;
+        for (uint i = 0; on && i < dk; i++) Sh[(ulong)i * dk + j] = decay * Sh[(ulong)i * dk + j] + kq[i] * delta;
+        float ms = block_sum(out * out, red) / (float)dk;
+        if (on) {
+            float zv = z[z_off + (ulong)t * zstride + h * dk + j];
+            o[o_off + (ulong)t * n_v * dk + h * dk + j] = out * rsqrtf(ms + eps) * norm[j] * sigmoidf(zv);
+        }
+    }
+}
+
+// a *= sigmoid(b) for m tokens of nh heads of w values: a contiguous, b's head values at
+// t * in_row + h * in_head + in_off (Qwen4's attention gate, interleaved with the queries).
+extern "C" __global__ void mul_sigmoid_heads(float* a, ulong a_off, const float* b, ulong b_off,
+                                             uint m, uint nh, uint w, uint in_row, uint in_head,
+                                             uint in_off) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m * nh * w) return;
+    uint j = i % w, r = i / w, hh = r % nh, t = r / nh;
+    a[a_off + i] *= sigmoidf(b[b_off + (ulong)t * in_row + hh * in_head + in_off + j]);
+}
+
+// The n-gram embedding's gate, a block per (token, stream) row r of d: s = key[r] . query[r]
+// rd, gated[r] = value[r / hc] sigmoid(sign(s) sqrt(max(|s|, 1e-6))).
+extern "C" __global__ void ple_gate(const float* key, ulong k_off, const float* query,
+                                    ulong q_off, const float* value, ulong v_off, float* gated,
+                                    ulong g_off, uint d, uint hc, float rd) {
+    __shared__ float red[32];
+    ulong at = (ulong)blockIdx.x * d;
+    float s = 0;
+    for (uint i = threadIdx.x; i < d; i += blockDim.x) s += key[k_off + at + i] * query[q_off + at + i];
+    s = block_sum(s, red) * rd;
+    float sign = s > 0.0f ? 1.0f : s < 0.0f ? -1.0f : 0.0f;
+    float g = sigmoidf(sign * sqrtf(fmaxf(fabsf(s), 1e-6f)));
+    const float* v = value + v_off + (ulong)(blockIdx.x / hc) * d;
+    for (uint i = threadIdx.x; i < d; i += blockDim.x) gated[g_off + at + i] = v[i] * g;
+}
 #endif  // RLI_MMA
