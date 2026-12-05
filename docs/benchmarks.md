@@ -3,6 +3,43 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-05: Qwen4-35B-A3B on CUDA, first support (RTX 5090, Windows)
+
+Qwen4-35B-A3B Q4_K_M at adf0463, every layer on the GPU (20.8 GB of weights; the n-gram table
+stays on the CPU); llama.cpp at 74e7f44 (its Qwen4 support), `-ngl 99`. `bench <model> --pp P
+--tg T --depth D --reps R --gpu-layers 999` and `llama-bench -m <model> -ngl 99 -p P -n T -d D -r R`,
+alternated twice with 30 s rests, tok/s; nvidia-smi sampled every 100 ms during each run (median
+of the busy samples: SM clock, utilization, power) and the peak VRAM used above idle:
+
+| | rli | llama.cpp | ratio | rli GPU | llama.cpp GPU |
+|---|---:|---:|---:|---|---|
+| pp512 | 801.9, 789.4 | 4581, 5264 | 0.15-0.18 | 2917 MHz 97% 290 W | 2415 MHz 52-56% 58-63 W |
+| pp4096 | 691.4, 689.4 | 4826, 5812 | 0.12-0.14 | 2902 MHz 97-99% 330 W | 2900 MHz 54% 290-320 W |
+| tg128 | 87.9, 87.3 | 191.8, 196.0 | 0.45 | 2917 MHz 68% 226 W | 2917 MHz 93-95% 320 W |
+| tg128 at depth 4096 | 79.5, 80.5 | 188.2, 191.7 | 0.42 | 2900 MHz 97% 330 W | 2910 MHz 94-96% 315-330 W |
+| peak VRAM above idle | 19.9-20.2 GB | 19.8-20.6 GB | | | |
+
+At about 3B active parameters (6 GFLOP a token), our pp512 is ~4.8 TFLOPS and llama.cpp's ~30;
+decode ~0.5 and ~1.2. The depth rows' GPU samples include the 4096-token prefill. Memory clock 13801 MHz throughout. Where ours goes (`RLI_CUDA_PROF=1`,
+every launch timed alone):
+
+- **pp512**: `delta_net` 43% (2.25 ms a layer: a block per value head, 32 blocks, stepping
+  through the tokens in turn), f32 matmuls of Q8_0 weights 33% and of BF16 7%; the experts' lean
+  matmuls 6%, attention 1.6%. CUDA has int8 kernels for Q4_K and Q6_K only, and `mm_each`
+  sends a group of matrices to the f16 GEMM only when none of them is F32/BF16, so Qwen4's Q8_0
+  projections (304 tensors: attention, DeltaNet, indexer, n-gram) run in f32.
+- **Decode**: about 1500 launches a token (40 layers of stream mixing, DeltaNet, MoE), Q8_0 and
+  BF16 as f32 matvecs (43% between them); no CUDA graph, so under WDDM the launches themselves
+  are much of a token. llama.cpp keeps the GPU 95% busy, we 68%.
+
+**Accuracy.** `dump_logits --precise` on a 3175-token prompt (past the 2048 positions the
+indexer keeps, so sparse attention and, token by token, its split-and-merge decode) against
+the CPU: token by token 1.2e-4, batched 0.027, top 5 the same (Metal's batched gap at that
+length was 0.2-0.6). `eval_quant --tokens 256` on README text with 20 GPU layers (it holds two
+copies of the model): decode KL mean 0.0113, max 0.45, top-1 95.3%, perplexity -0.5%; prompts
+(`--batch`) KL 0.0069, max 0.10, top-1 95.7%, perplexity -1.1%: the CPU's int8 level (0.0119,
+96.5%), since the experts take the int8 kernels.
+
 ## 2026-12-05: Qwen4-35B-A3B on Metal, first support (M4, 24 GB)
 
 Qwen4-35B-A3B Q4_K_M (three files, 21 GB of weights plus the
