@@ -3,16 +3,17 @@
 //! run. A DeltaNet layer's state (a matrix per value head) and conv inputs stay on the GPU
 //! between passes; the n-gram embedding's table rows are gathered on the CPU and uploaded.
 //!
-//! Attention runs over every position, so an indexed layer is refused past `top_k` positions,
-//! where the CPU attends to the blocks its indexer picks. Nor can the state go back to a
-//! checkpoint yet: a pass must start where the last one ended.
+//! An attention layer with an indexer keeps its keys (each position's, and each complete
+//! block's, pooled) on the GPU too; past `top_k` positions each query attends to the blocks
+//! they pick, as on the CPU. The state can't go back to a checkpoint yet: a pass must start
+//! where the last one ended.
 
 use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes, mm};
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{HcMix, Mixer, Weights};
 use crate::model::{Ffn, Model, Weight};
 use rli_core::metal::{
-    At, AttnParams, Batch, BatchAttnParams, DeltaShape, Gpu, GpuBuf, Heads, RopeArgs,
+    At, AttnParams, Batch, BatchAttnParams, Blocks, DeltaShape, Gpu, GpuBuf, Heads, RopeArgs,
 };
 use std::any::Any;
 use std::sync::Mutex;
@@ -30,6 +31,8 @@ enum Mixer4 {
     Attn {
         q_norm: GpuBuf,
         k_norm: GpuBuf,
+        /// The indexer's query and key norms.
+        index: Option<(GpuBuf, GpuBuf)>,
     },
 }
 
@@ -93,6 +96,9 @@ struct Bufs {
     ba: GpuBuf,
     emb: GpuBuf,
     val: GpuBuf,
+    /// The indexer's queries, and the key blocks each keeps (u32).
+    qi: GpuBuf,
+    sel: GpuBuf,
 }
 
 impl Bufs {
@@ -116,8 +122,16 @@ impl Bufs {
             ba: gpu.alloc(cap * 2 * q.n_v),
             emb: gpu.alloc(cap * n_in),
             val: gpu.alloc(cap * d),
+            qi: gpu.alloc(cap * q.idx_heads * q.idx_dim),
+            sel: gpu.alloc(cap * keep_blocks(q).unwrap_or(0)),
         }
     }
+}
+
+/// The key blocks a query keeps: the most any layer's `top_k` holds.
+fn keep_blocks(q: &Config4) -> Option<usize> {
+    let ratios = q.ratio.iter().zip(&q.recurrent).filter(|(_, rec)| !**rec);
+    ratios.map(|(&r, _)| q.top_k / r).max()
 }
 
 /// A session's state on the GPU: the attention layers' KV cache, each DeltaNet layer's state
@@ -125,9 +139,49 @@ impl Bufs {
 pub(super) struct State4 {
     kv: Kv,
     delta: Vec<Option<(GpuBuf, GpuBuf)>>,
+    /// Each indexed layer's keys, a row per position and per complete block, for `index_cap`
+    /// positions.
+    index: Vec<Option<(GpuBuf, GpuBuf)>>,
+    index_cap: usize,
+    /// Every query's score of every block, in a pass that picks blocks.
+    scores: Option<GpuBuf>,
     ple_tail: Option<GpuBuf>,
     /// Positions taken in.
     done: usize,
+}
+
+impl State4 {
+    /// Makes room for the indexer's keys at positions `0..need` and, for `n` queries that pick
+    /// blocks, their scores, keeping what is there.
+    fn reserve(&mut self, m: &Metal, q: &Config4, need: usize, n: usize) {
+        if need > self.index_cap {
+            let cap = need.max(2 * self.index_cap).min(self.kv.max_ctx);
+            for (l, ix) in self.index.iter_mut().enumerate() {
+                if let Some((raw, blocks)) = ix {
+                    let new = (
+                        m.gpu.alloc(cap * q.idx_dim),
+                        m.gpu.alloc(cap / q.ratio[l] * q.idx_dim),
+                    );
+                    // SAFETY: every pass waits for the GPU, so none is in flight between calls.
+                    unsafe {
+                        new.0.as_mut_slice()[..raw.len()].copy_from_slice(raw.as_slice());
+                        new.1.as_mut_slice()[..blocks.len()].copy_from_slice(blocks.as_slice());
+                    }
+                    *ix = Some(new);
+                }
+            }
+            self.index_cap = cap;
+        }
+        let scores = (self.index.iter().enumerate())
+            .filter(|(l, ix)| ix.is_some() && need / q.ratio[*l] > q.top_k / q.ratio[*l])
+            .map(|(l, _)| n * (need / q.ratio[l]))
+            .max()
+            .unwrap_or(0);
+        let have = self.scores.as_ref().map_or(0, |s| s.len());
+        if have < scores {
+            self.scores = Some(m.gpu.alloc(scores.max(2 * have)));
+        }
+    }
 }
 
 pub(super) fn new_state(m: &Metal, max_ctx: usize) -> State4 {
@@ -140,10 +194,21 @@ pub(super) fn new_state(m: &Metal, max_ctx: usize) -> State4 {
             Mixer4::Attn { .. } => None,
         })
         .collect();
+    let index = q4
+        .layers
+        .iter()
+        .map(|l| match l.mixer {
+            Mixer4::Attn { index: Some(_), .. } => Some((m.gpu.alloc(0), m.gpu.alloc(0))),
+            _ => None,
+        })
+        .collect();
     let ple_tail = q4.layers.iter().find_map(|l| l.ple.as_ref());
     State4 {
         kv: Kv::new(m, KV_INITIAL.min(max_ctx), max_ctx),
         delta,
+        index,
+        index_cap: 0,
+        scores: None,
         ple_tail: ple_tail.map(|p| m.gpu.alloc(p.tail)),
         done: 0,
     }
@@ -157,7 +222,12 @@ pub(super) fn layer_weights(w: &Weights) -> Vec<Vec<&Weight>> {
             let mut v = vec![&l.hc_attn.down, &l.hc_attn.up, &l.hc_ffn.down, &l.hc_ffn.up];
             match &l.mixer {
                 Mixer::Delta(d) => v.extend([&d.qkvz, &d.ba, &d.out]),
-                Mixer::Attn(a) => v.extend([&a.wq, &a.wk, &a.wv, &a.wo]),
+                Mixer::Attn(a) => {
+                    v.extend([&a.wq, &a.wk, &a.wv, &a.wo]);
+                    if let Some(ix) = &a.indexer {
+                        v.extend([&ix.q, &ix.k]);
+                    }
+                }
             }
             if let Some(p) = &l.ple {
                 v.extend([&p.key, &p.value]);
@@ -195,6 +265,8 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Q4Gpu {
                 Mixer::Attn(a) => Mixer4::Attn {
                     q_norm: gpu.upload(&a.q_norm),
                     k_norm: gpu.upload(&a.k_norm),
+                    index: (a.indexer.as_ref())
+                        .map(|ix| (gpu.upload(&ix.q_norm), gpu.upload(&ix.k_norm))),
                 },
             },
             ple: l.ple.as_ref().zip(q.ple.as_ref()).map(|(p, pc)| Ple4 {
@@ -236,6 +308,7 @@ pub(super) fn forward(
     let q = c.qwen4.as_ref().expect("Qwen4 config");
     let n = xs.len() / (q.hc * c.n_embd);
     st.kv.reserve(m, pos + n);
+    st.reserve(m, q, pos + n, n);
     let vocab = model.output.rows;
     let logits = logits.filter(|_| m.covers_all);
     let rows = logits.as_ref().map_or(0, |l| l.len() / vocab);
@@ -366,20 +439,39 @@ fn run(
                 b.delta_net(qkv, z, ch + vd, ba, dt_bias, a, norm, sm, o, n, shape);
                 mm(&mut b, &dl.out, o, out, n);
             }
-            (Mixer::Attn(a), Mixer4::Attn { q_norm, k_norm }) => {
+            (
+                Mixer::Attn(a),
+                Mixer4::Attn {
+                    q_norm,
+                    k_norm,
+                    index,
+                },
+            ) => {
                 let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
                 let (q_dim, kv_dim) = (nh * hd, nkv * hd);
+                let (di, ih) = (q.idx_dim, q.idx_heads);
                 let ratio = q.ratio[l];
-                assert!(
-                    a.indexer.is_none() || (pos + n) / ratio <= q.top_k / ratio,
-                    "Qwen4's sparse attention (past {} positions) doesn't run on Metal yet",
-                    q.top_k
-                );
+                let indexer = (a.indexer.as_ref().zip(index.as_ref())).zip(st.index[l].as_ref());
+                let blk = Blocks {
+                    n,
+                    pos,
+                    ratio,
+                    keep: q.top_k / ratio,
+                };
+                // Past `top_k` positions, each query attends to the blocks the indexer picks.
+                let sparse = indexer.is_some() && blk.stride() > blk.keep;
+                let qi = At(&bf.qi, 0);
                 let (qg, qs, k, v) = (At(&bf.a, 0), At(&s.q, 0), At(&s.k, 0), At(&s.v, 0));
                 mm(&mut b, &a.wq, xb, qg, n);
                 b.free = true;
                 mm(&mut b, &a.wk, xb, k, n);
                 mm(&mut b, &a.wv, xb, v, n);
+                if let Some(((ix, _), (raw, _))) = indexer {
+                    mm(&mut b, &ix.k, xb, At(raw, pos * di), n);
+                    if sparse {
+                        mm(&mut b, &ix.q, xb, qi, n);
+                    }
+                }
                 b.free = false;
                 // Each head's query out of its [query | gate] row.
                 let gated = Heads {
@@ -413,10 +505,46 @@ fn run(
                 b.store_kv(v, &st.kv.v[l], pos * kv_dim, n * kv_dim);
                 b.free = false;
                 b.store_kv(k, &st.kv.k[l], pos * kv_dim, n * kv_dim);
+                if let Some(((_, (iq_norm, ik_norm)), (raw, blocks))) = indexer {
+                    // The blocks this pass completes; they are kept while every one is attended to.
+                    let first = pos / ratio;
+                    if blk.stride() > first {
+                        let count = blk.stride() - first;
+                        let rope = (c.rope_dim, c.rope_theta);
+                        b.index_pool(raw, ik_norm, blocks, first, count, ratio, di, rope, eps);
+                    }
+                    if sparse {
+                        b.rmsnorm(qi, qi, iq_norm, n * ih, di, eps);
+                        let r = RopeArgs {
+                            n_tokens: n,
+                            n_heads: ih,
+                            head_dim: di,
+                            rope_dim: c.rope_dim,
+                            pos,
+                            theta: c.rope_theta,
+                            neox: true,
+                            freq_factors: None,
+                        };
+                        b.rope(qi, &r);
+                        let scores = st.scores.as_ref().expect("reserved for the pass");
+                        b.index_scores(qi, blocks, scores, blk, ih, di);
+                        b.index_topk(scores, &bf.sel, blk);
+                    }
+                }
                 let scale = 1.0 / (hd as f32).sqrt();
                 let att = At(&s.att, 0);
                 let (kc, vc) = (&st.kv.k[l], &st.kv.v[l]);
-                if n == 1 {
+                if sparse {
+                    let p = AttnParams {
+                        n_head: nh as u32,
+                        n_kv: nkv as u32,
+                        head_dim: hd as u32,
+                        n_pos: 0,
+                        kv_dim: kv_dim as u32,
+                        scale,
+                    };
+                    b.attention_sparse(qs, kc, vc, att, &st.kv.part, &bf.sel, &p, blk);
+                } else if n == 1 {
                     let p = AttnParams {
                         n_head: nh as u32,
                         n_kv: nkv as u32,

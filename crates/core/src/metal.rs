@@ -113,7 +113,12 @@ const FEW_SIMDGROUPS: usize = 8;
 /// the head sizes that kernel is compiled for; other sizes and f32 caches take the general one.
 const ATTN_STAGED_HEADS: u32 = 4;
 const ATTN_STAGED_DIMS: [usize; 5] = [16, 32, 64, 96, 128];
-const OTHER_KERNELS: [&str; 53] = [
+const OTHER_KERNELS: [&str; 58] = [
+    "index_pool",
+    "index_scores",
+    "index_topk",
+    "attention_sparse_f32",
+    "attention_sparse_f16",
     "attention_mla_f16",
     "attention_mla_f32",
     "hc_silu",
@@ -548,6 +553,57 @@ struct DeltaParams {
     scale: f32,
 }
 #[repr(C)]
+struct PoolParams {
+    first: u32,
+    ratio: u32,
+    di: u32,
+    rope_dim: u32,
+    theta: f32,
+    eps: f32,
+}
+#[repr(C)]
+struct ScoreParams {
+    pos: u32,
+    ratio: u32,
+    stride: u32,
+    heads: u32,
+    di: u32,
+    scale: f32,
+}
+#[repr(C)]
+struct BlockTopkParams {
+    pos: u32,
+    ratio: u32,
+    stride: u32,
+    keep: u32,
+}
+#[repr(C)]
+struct SparseAttnParams {
+    p: AttnParams,
+    ratio: u32,
+    keep: u32,
+    n_parts: u32,
+}
+
+/// The shapes of Qwen4's key-block indexer for one pass of [`Batch::index_scores`],
+/// [`Batch::index_topk`] and [`Batch::attention_sparse`]: `n` queries from position `pos`, key
+/// blocks of `ratio` positions, `keep` blocks kept per query.
+#[derive(Clone, Copy)]
+pub struct Blocks {
+    pub n: usize,
+    pub pos: usize,
+    pub ratio: usize,
+    pub keep: usize,
+}
+
+impl Blocks {
+    /// The complete blocks by the pass's last position: the row length of its scores.
+    pub fn stride(&self) -> usize {
+        (self.pos + self.n) / self.ratio
+    }
+}
+
+#[repr(C)]
 struct PleParams {
     d: u32,
     hc: u32,
@@ -612,6 +668,7 @@ struct RopeParams {
     has_ff: u32,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct AttnParams {
     pub n_head: u32,
     pub n_kv: u32,
@@ -628,6 +685,8 @@ pub const ATTN_CHUNK: usize = 256;
 const MLA_ROPE: usize = 64;
 const MLA_LAT: usize = 512;
 const ATTN_THREADS: usize = 128;
+/// Threads of `index_topk`: a multiple of 32, at most 1024 (its scans).
+const TOPK_THREADS: usize = 256;
 
 /// f32s of scratch [`Batch::attention`] needs for `n_pos` positions.
 pub fn attention_part_len(n_head: usize, head_dim: usize, n_pos: usize) -> usize {
@@ -2042,6 +2101,181 @@ impl Batch<'_> {
         );
         let threads = (d / 2).next_multiple_of(32).clamp(32, REDUCE_THREADS);
         self.dispatch(self.gpu.other("ple_gate"), rows, threads);
+    }
+
+    /// Qwen4's indexer: pools key blocks `first..first + count` from `raw` (a key of `di` per
+    /// position) into `blocks`: each block's mean key, normed by `w` and rotated (NeoX, `rope_dim`
+    /// of its dims) to the block's first position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_pool(
+        &mut self,
+        raw: &GpuBuf,
+        w: &GpuBuf,
+        blocks: &GpuBuf,
+        first: usize,
+        count: usize,
+        ratio: usize,
+        di: usize,
+        rope: (usize, f32),
+        eps: f32,
+    ) {
+        let (rope_dim, theta) = rope;
+        let end = first + count;
+        assert!(count >= 1 && rope_dim <= di && rope_dim.is_multiple_of(2) && w.len >= di);
+        assert!(end * ratio * di <= raw.len && end * di <= blocks.len);
+        self.bind(0, raw.into());
+        self.bind(1, w.into());
+        self.bind(2, blocks.into());
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            3,
+            &PoolParams {
+                first: u(first),
+                ratio: u(ratio),
+                di: u(di),
+                rope_dim: u(rope_dim),
+                theta,
+                eps,
+            },
+        );
+        let threads = di.next_multiple_of(32).min(REDUCE_THREADS);
+        self.dispatch(self.gpu.other("index_pool"), count, threads);
+    }
+
+    /// Each query's score of each key block the pass reaches (`b.stride()` a query, -inf for
+    /// blocks not complete at its position): the sum over `heads` query heads of `di` (at `q`)
+    /// of max(q . block, 0) / sqrt(di).
+    pub fn index_scores(
+        &mut self,
+        q: At<'_>,
+        blocks: &GpuBuf,
+        scores: &GpuBuf,
+        b: Blocks,
+        heads: usize,
+        di: usize,
+    ) {
+        let stride = b.stride();
+        assert!(b.n >= 1 && stride >= 1 && di.is_multiple_of(4));
+        assert!(q.1 + b.n * heads * di <= q.0.len && stride * di <= blocks.len);
+        assert!(b.n * stride <= scores.len);
+        self.bind(0, q);
+        self.bind(1, blocks.into());
+        self.bind(2, scores.into());
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            3,
+            &ScoreParams {
+                pos: u(b.pos),
+                ratio: u(b.ratio),
+                stride: u(stride),
+                heads: u(heads),
+                di: u(di),
+                scale: 1.0 / (di as f32).sqrt(),
+            },
+        );
+        let groups = (stride.div_ceil(64), b.n);
+        self.dispatch2(self.gpu.other("index_scores"), groups, 64);
+    }
+
+    /// Each query's best `b.keep` key blocks by `scores` (from [`Batch::index_scores`]), the
+    /// lower block first among equal scores, as block numbers (u32) in order at `sel`, `b.keep`
+    /// a query; every complete block where there are no more.
+    pub fn index_topk(&mut self, scores: &GpuBuf, sel: &GpuBuf, b: Blocks) {
+        assert!(b.n >= 1 && b.keep >= 1 && b.n * b.stride() <= scores.len);
+        assert!(b.n * b.keep <= sel.len);
+        self.bind(0, scores.into());
+        self.bind(1, sel.into());
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            2,
+            &BlockTopkParams {
+                pos: u(b.pos),
+                ratio: u(b.ratio),
+                stride: u(b.stride()),
+                keep: u(b.keep),
+            },
+        );
+        self.dispatch(self.gpu.other("index_topk"), b.n, TOPK_THREADS);
+    }
+
+    /// Attention of `b.n` queries at positions `b.pos..` (`p.n_pos` unused) over the positions
+    /// of the key blocks [`Batch::index_topk`] kept for each (`sel`), then those of its own
+    /// incomplete block. One query is split over chunks of positions merged in `part` (at
+    /// least [`attention_part_len`] f32s for `b.pos + 1` positions); several take a
+    /// threadgroup per query head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sparse(
+        &mut self,
+        q: At<'_>,
+        k: &KvBuf,
+        v: &KvBuf,
+        out: At<'_>,
+        part: &GpuBuf,
+        sel: &GpuBuf,
+        p: &AttnParams,
+        b: Blocks,
+    ) {
+        let (n_head, hd) = (p.n_head as usize, p.head_dim as usize);
+        assert!(
+            hd.is_multiple_of(4) && hd / 4 <= ATTN_THREADS,
+            "unsupported head_dim {hd}"
+        );
+        assert!(b.n >= 1 && b.keep >= 1 && b.n * b.keep <= sel.len);
+        assert!(k.half == v.half && (b.pos + b.n) * p.kv_dim as usize <= k.len.min(v.len));
+        assert!(q.1 + b.n * n_head * hd <= q.0.len && out.1 + b.n * n_head * hd <= out.0.len);
+        let n_pos = b.pos + 1;
+        let attended = (n_pos / b.ratio).min(b.keep) * b.ratio + n_pos % b.ratio;
+        let n_parts = if b.n == 1 {
+            attended.div_ceil(ATTN_CHUNK)
+        } else {
+            1
+        };
+        if n_parts > 1 {
+            assert!(part.len >= attention_part_len(n_head, hd, n_pos));
+        }
+        self.bind(0, q);
+        self.bind_kv(1, k);
+        self.bind_kv(2, v);
+        self.bind(3, part.into());
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        self.params(
+            4,
+            &SparseAttnParams {
+                // The kernel reads this field as the first query's position.
+                p: AttnParams {
+                    n_pos: u(b.pos),
+                    ..*p
+                },
+                ratio: u(b.ratio),
+                keep: u(b.keep),
+                n_parts: u(n_parts),
+            },
+        );
+        self.bind(5, out);
+        self.bind(6, sel.into());
+        let kernel = if k.half {
+            "attention_sparse_f16"
+        } else {
+            "attention_sparse_f32"
+        };
+        self.dispatch2(
+            self.gpu.other(kernel),
+            (b.n * n_head, n_parts),
+            ATTN_THREADS,
+        );
+        if n_parts == 1 {
+            return; // the kernel wrote `out` itself
+        }
+        self.bind(0, part.into());
+        self.bind(1, out);
+        self.params(
+            2,
+            &AttnMergeParams {
+                head_dim: p.head_dim,
+                n_chunks: n_parts as u32,
+            },
+        );
+        self.dispatch(self.gpu.other("attention_merge"), n_head, ATTN_THREADS);
     }
 
     /// `a += b`

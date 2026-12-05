@@ -702,3 +702,137 @@ fn metal_attention_mla_matches_cpu() {
         assert!(err < tol, "half {half}: max |diff| = {err}");
     }
 }
+
+/// Qwen4's sparse attention: block scores, the top blocks (scores clipped at 0 tie, so the
+/// lower block must win) and attention over their positions, against the same on the CPU. One
+/// query takes several parts merged; a pass of several, more than one chunk of positions each,
+/// some of them still attending to every block.
+#[test]
+fn metal_sparse_attention_matches_cpu() {
+    use rli_core::metal::{At, AttnParams, Blocks, attention_part_len};
+    let (nh, nkv, hd, ih, di) = (4usize, 2usize, 64usize, 2usize, 32usize);
+    let (ratio, keep) = (4usize, 128usize);
+    let kv_dim = nkv * hd;
+    let mut page = Pages::new(PAGE);
+    // SAFETY: page-aligned memory that outlives the device; no weights are read.
+    let gpu = unsafe { Gpu::new(page.bytes(), &[]) }.expect("Metal device");
+    let wave = |i: usize, k: usize| ((i * k) % 997) as f32 / 498.5 - 1.0;
+    for (pos, n) in [(700, 1), (500, 20)] {
+        let end = pos + n;
+        let nb = end / ratio;
+        let rows = end.next_multiple_of(8);
+        let k: Vec<f32> = (0..rows * kv_dim).map(|i| wave(i, 31)).collect();
+        let v: Vec<f32> = (0..rows * kv_dim).map(|i| wave(i, 53)).collect();
+        let q: Vec<f32> = (0..n * nh * hd).map(|i| wave(i, 17)).collect();
+        let qi: Vec<f32> = (0..n * ih * di).map(|i| wave(i, 41)).collect();
+        let blocks: Vec<f32> = (0..nb * di).map(|i| wave(i, 29)).collect();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let blk = Blocks {
+            n,
+            pos,
+            ratio,
+            keep,
+        };
+        // Each query's positions, as the CPU picks them.
+        let picked: Vec<Vec<usize>> = (0..n)
+            .map(|t| {
+                let np = pos + t + 1;
+                let nv = np / ratio;
+                let qt = &qi[t * ih * di..][..ih * di];
+                let score: Vec<f32> = (0..nv)
+                    .map(|b| {
+                        let kb = &blocks[b * di..][..di];
+                        qt.chunks(di)
+                            .map(|qh| qh.iter().zip(kb).map(|(a, b)| a * b).sum::<f32>().max(0.0))
+                            .sum::<f32>()
+                            / (di as f32).sqrt()
+                    })
+                    .collect();
+                let mut order: Vec<usize> = (0..nv).collect();
+                order.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
+                let mut kept = order[..keep.min(nv)].to_vec();
+                kept.sort_unstable();
+                let mut ps: Vec<usize> = kept
+                    .iter()
+                    .flat_map(|b| b * ratio..(b + 1) * ratio)
+                    .collect();
+                ps.extend(np - np % ratio..np);
+                ps
+            })
+            .collect();
+        let skips = |t: usize| picked[t].len() < pos + t + 1;
+        assert!(skips(n - 1), "the last query must skip blocks");
+        assert!(
+            picked.iter().all(|p| p.len() > 256),
+            "every query over several chunks"
+        );
+        for half in [false, true] {
+            let round = |x: &[f32]| -> Vec<f32> {
+                if half {
+                    x.iter()
+                        .map(|&v| rli_core::half::f16_to_f32(f32_to_f16(v)))
+                        .collect()
+                } else {
+                    x.to_vec()
+                }
+            };
+            let (ks, vs) = (round(&k), round(&v));
+            let (kc, vc) = (
+                gpu.alloc_kv(rows * kv_dim, half),
+                gpu.alloc_kv(rows * kv_dim, half),
+            );
+            let (kb, vb) = (gpu.upload(&k), gpu.upload(&v));
+            let (qb, qib, bb) = (gpu.upload(&q), gpu.upload(&qi), gpu.upload(&blocks));
+            let (scores, sel) = (gpu.alloc(n * nb), gpu.alloc(n * keep));
+            let part = gpu.alloc(attention_part_len(nh, hd, pos + 1));
+            let out = gpu.alloc(n * nh * hd);
+            let mut b = gpu.batch();
+            b.store_kv(At(&kb, 0), &kc, 0, rows * kv_dim);
+            b.store_kv(At(&vb, 0), &vc, 0, rows * kv_dim);
+            b.index_scores(At(&qib, 0), &bb, &scores, blk, ih, di);
+            b.index_topk(&scores, &sel, blk);
+            let p = AttnParams {
+                n_head: nh as u32,
+                n_kv: nkv as u32,
+                head_dim: hd as u32,
+                n_pos: 0,
+                kv_dim: kv_dim as u32,
+                scale,
+            };
+            b.attention_sparse(At(&qb, 0), &kc, &vc, At(&out, 0), &part, &sel, &p, blk);
+            b.finish();
+            // SAFETY: the batch has completed.
+            let got = unsafe { out.as_slice() };
+            let mut err = 0f32;
+            for (t, ps) in picked.iter().enumerate() {
+                for h in 0..nh {
+                    let at = (h / (nh / nkv)) * hd;
+                    let qh = &q[(t * nh + h) * hd..][..hd];
+                    let mut s: Vec<f32> = ps
+                        .iter()
+                        .map(|&j| {
+                            let kr = &ks[j * kv_dim + at..][..hd];
+                            scale * qh.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>()
+                        })
+                        .collect();
+                    let mx = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    s.iter_mut().for_each(|x| *x = (*x - mx).exp());
+                    let sum: f32 = s.iter().sum();
+                    for d in 0..hd {
+                        let want: f32 = ps
+                            .iter()
+                            .zip(&s)
+                            .map(|(&j, w)| w * vs[j * kv_dim + at + d])
+                            .sum::<f32>()
+                            / sum;
+                        err = err.max((got[(t * nh + h) * hd + d] - want).abs());
+                    }
+                }
+            }
+            assert!(
+                err < 1e-5,
+                "pos {pos} n {n} half {half}: max |diff| = {err}"
+            );
+        }
+    }
+}

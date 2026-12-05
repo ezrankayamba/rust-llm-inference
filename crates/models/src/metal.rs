@@ -1281,6 +1281,19 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
             c.n_expert
         )));
     }
+    // Qwen4's kernels: a DeltaNet thread per key dim, the indexer's keys four values at a time,
+    // and its prompts' attention without the one-token fallback other models have.
+    if let Some(q) = &c.qwen4
+        && (q.dk > 256
+            || !q.idx_dim.is_multiple_of(4)
+            || !c.head_dim.is_multiple_of(8)
+            || c.head_dim > 256)
+    {
+        return Err(BackendError(format!(
+            "Qwen4 with key heads of {}, indexer keys of {} and attention heads of {}: no Metal kernel",
+            q.dk, q.idx_dim, c.head_dim
+        )));
+    }
     // The widest FFN among the layers. Not the output head, which has n_embd columns too:
     // counting its rows made the gate and up scratch a chunk of vocabulary-sized rows each
     // (622 MB on Qwen3-30B-A3B).

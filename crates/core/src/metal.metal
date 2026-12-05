@@ -1981,3 +1981,259 @@ kernel void ple_gate(device const float* key [[buffer(0)]], device const float* 
     device const float* v = value + ulong(r / p.hc) * p.d;
     for (uint i = tid; i < p.d; i += tgs) gated[at + i] = v[i] * g;
 }
+
+// ---- Qwen4's sparse attention (QSA): the indexer's key blocks, their scores, the top blocks,
+// and attention over the positions of the blocks a query keeps ----
+
+struct PoolParams { uint first; uint ratio; uint di; uint rope_dim; float theta; float eps; };
+
+// Block first + tg's key: the mean of its `ratio` positions' raw keys, normed by `w` and rotated
+// (NeoX) to the block's first position, as the CPU does.
+kernel void index_pool(device const float* raw [[buffer(0)]], device const float* w [[buffer(1)]],
+                       device float* blocks [[buffer(2)]], constant PoolParams& p [[buffer(3)]],
+                       uint tg [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                       uint tgs [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[32];
+    uint b = p.first + tg, di = p.di;
+    device const float* r = raw + ulong(b) * p.ratio * di;
+    auto mean = [&](uint d) {
+        float m = 0;
+        for (uint j = 0; j < p.ratio; j++) m += r[j * di + d];
+        return m / float(p.ratio);
+    };
+    float s = 0;
+    for (uint d = tid; d < di; d += tgs) {
+        float m = mean(d);
+        s += m * m;
+    }
+    s = tg_reduce_sum(s, red, lane, sg, (tgs + 31) / 32);
+    float scale = 1.0f / sqrt(s / float(di) + p.eps);
+    device float* o = blocks + ulong(b) * di;
+    uint half_dim = p.rope_dim / 2;
+    for (uint d = tid; d < di; d += tgs) {
+        if (d >= half_dim && d < p.rope_dim) continue; // rotated with its partner
+        float x0 = mean(d) * scale * w[d];
+        if (d >= p.rope_dim) {
+            o[d] = x0;
+            continue;
+        }
+        float x1 = mean(d + half_dim) * scale * w[d + half_dim];
+        float freq = precise::pow(p.theta, -2.0f * float(d) / float(p.rope_dim));
+        float ang = float(b * p.ratio) * freq;
+        float c = precise::cos(ang), sn = precise::sin(ang);
+        o[d] = x0 * c - x1 * sn;
+        o[d + half_dim] = x0 * sn + x1 * c;
+    }
+}
+
+struct ScoreParams { uint pos; uint ratio; uint stride; uint heads; uint di; float scale; };
+
+// scores[t * stride + b]: query t's score of key block b, the sum over the indexer's heads of
+// max(q_h . block, 0), scaled; -inf for blocks that aren't complete at the query's position.
+kernel void index_scores(device const float* q [[buffer(0)]], device const float* blocks [[buffer(1)]],
+                         device float* scores [[buffer(2)]], constant ScoreParams& p [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint b = gid.x, t = gid.y;
+    if (b >= p.stride) return;
+    device float* out = scores + ulong(t) * p.stride + b;
+    if (b >= (p.pos + t + 1) / p.ratio) {
+        *out = -INFINITY;
+        return;
+    }
+    device const float* k = blocks + ulong(b) * p.di;
+    device const float* qt = q + ulong(t) * p.heads * p.di;
+    float s = 0;
+    for (uint h = 0; h < p.heads; h++) {
+        float4 d4 = 0;
+        for (uint d = 0; d < p.di; d += 4)
+            d4 += float4(*(device const packed_float4*)(qt + h * p.di + d)) *
+                  float4(*(device const packed_float4*)(k + d));
+        s += max(sum4(d4), 0.0f);
+    }
+    *out = s * p.scale;
+}
+
+// An order-preserving map of floats to unsigned integers (-0 below +0, as Rust's total_cmp).
+inline uint order_key(float f) {
+    uint u = as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// The sum of v over the threads before this one.
+inline uint tg_scan(uint v, threadgroup uint* sums, uint lane, uint sg, uint n_sg) {
+    uint incl = simd_prefix_inclusive_sum(v);
+    if (lane == 31) sums[sg] = incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint s = lane < n_sg ? sums[lane] : 0;
+        sums[32 + lane] = simd_prefix_exclusive_sum(s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint r = sums[32 + sg] + incl - v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+struct BlockTopkParams { uint pos; uint ratio; uint stride; uint keep; };
+
+// A threadgroup per query t: the `keep` best of its complete blocks, best score first and the
+// lower block first among equal scores (the CPU's order), written to sel[t * keep..] in block
+// order; every block while there are no more than `keep`. The keep-th best score is found
+// 4 bits at a time (radix select), then each thread writes its share of the blocks in order.
+kernel void index_topk(device const float* scores [[buffer(0)]], device uint* sel [[buffer(1)]],
+                       constant BlockTopkParams& p [[buffer(2)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                       uint tgs [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[16];
+    threadgroup uint pick[2];
+    threadgroup uint sums[64];
+    uint nv = (p.pos + t + 1) / p.ratio, n_sg = (tgs + 31) / 32;
+    device uint* out = sel + ulong(t) * p.keep;
+    if (nv <= p.keep) {
+        for (uint i = tid; i < nv; i += tgs) out[i] = i;
+        return;
+    }
+    device const float* row = scores + ulong(t) * p.stride;
+    uint prefix = 0, mask = 0, want = p.keep;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        if (tid < 16) atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < nv; i += tgs) {
+            uint k = order_key(row[i]);
+            if ((k & mask) == prefix)
+                atomic_fetch_add_explicit(&hist[(k >> shift) & 15], 1, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint above = 0;
+            for (int bin = 15; bin >= 0; bin--) {
+                uint c = atomic_load_explicit(&hist[bin], memory_order_relaxed);
+                if (above + c >= want) {
+                    pick[0] = uint(bin);
+                    pick[1] = want - above;
+                    break;
+                }
+                above += c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= pick[0] << shift;
+        mask |= 15u << shift;
+        want = pick[1];
+    }
+    // `prefix` is the keep-th best key; the first `want` blocks with it are kept.
+    uint per = (nv + tgs - 1) / tgs, lo = min(nv, tid * per), hi = min(nv, lo + per);
+    uint eq = 0, gt = 0;
+    for (uint i = lo; i < hi; i++) {
+        uint k = order_key(row[i]);
+        eq += k == prefix;
+        gt += k > prefix;
+    }
+    uint eq_before = tg_scan(eq, sums, lane, sg, n_sg);
+    uint take = want > eq_before ? min(want - eq_before, eq) : 0;
+    uint at = tg_scan(gt + take, sums, lane, sg, n_sg);
+    for (uint i = lo; i < hi; i++) {
+        uint k = order_key(row[i]);
+        if (k > prefix || (k == prefix && take > 0)) {
+            take -= k == prefix;
+            out[at++] = i;
+        }
+    }
+}
+
+struct SparseAttnParams { uint n_head; uint n_kv; uint head_dim; uint pos; uint kv_dim; float scale;
+                          uint ratio; uint keep; uint n_parts; };
+
+// Attention of query head h of token t (tg.x = t * n_head + h) over the positions of the key
+// blocks sel[t] keeps, then its incomplete block's, split into n_parts parts (tg.y) merged
+// by attention_merge, or written to res when there is one. Online softmax over chunks of
+// ATTN_CHUNK positions; four dims a thread, the positions dealt out over the threads that
+// share them. Needs head_dim % 4 == 0 and head_dim / 4 <= threads <= ATTN_CHUNK / 2.
+template <typename T>
+inline void attention_sparse_impl(device const float* q, device const T* kc, device const T* vc,
+                                  device float* part, device float* res, device const uint* sel,
+                                  constant SparseAttnParams& p, threadgroup float* sc,
+                                  threadgroup float* pv, threadgroup float* red, uint2 tg,
+                                  uint tid, uint tgs, uint lane, uint sg) {
+    uint t = tg.x / p.n_head, h = tg.x % p.n_head, hd = p.head_dim, n_sg = (tgs + 31) / 32;
+    uint np = p.pos + t + 1, nk = min(np / p.ratio, p.keep);
+    uint total = nk * p.ratio + np % p.ratio, tail = np - np % p.ratio;
+    uint per = (total + p.n_parts - 1) / p.n_parts;
+    uint start = min(total, tg.y * per), end = min(total, start + per);
+    device const uint* bl = sel + ulong(t) * p.keep;
+    uint kv_off = (h / (p.n_head / p.n_kv)) * hd;
+    device const float* qh = q + ulong(tg.x) * hd;
+    auto at = [&](uint i) {
+        uint j = i / p.ratio;
+        uint ps = j < nk ? bl[j] * p.ratio + i % p.ratio : tail + (i - nk * p.ratio);
+        return ulong(ps) * p.kv_dim + kv_off;
+    };
+    uint groups = hd / 4, shares = tgs / groups, g = tid % groups, share = tid / groups;
+    float m = -INFINITY, l = 0;
+    float4 o = 0;
+    for (uint s0 = start; s0 < end; s0 += ATTN_CHUNK) {
+        uint cnt = min(ATTN_CHUNK, end - s0);
+        float mx = -INFINITY;
+        for (uint i = tid; i < cnt; i += tgs) {
+            device const T* k = kc + at(s0 + i);
+            float4 s4 = 0;
+            for (uint d = 0; d < hd; d += 4)
+                s4 += float4(*(device const packed_float4*)(qh + d)) *
+                      float4(*(device const vec<T, 4>*)(k + d));
+            float s = sum4(s4) * p.scale;
+            sc[i] = s;
+            mx = max(mx, s);
+        }
+        mx = tg_reduce_max(mx, red, lane, sg, n_sg);
+        float mn = max(m, mx), sum = 0;
+        for (uint i = tid; i < cnt; i += tgs) {
+            float e = exp(sc[i] - mn);
+            sc[i] = e;
+            sum += e;
+        }
+        sum = tg_reduce_sum(sum, red, lane, sg, n_sg);
+        float f = exp(m - mn);
+        l = l * f + sum;
+        o *= f;
+        m = mn;
+        if (share < shares)
+            for (uint i = share; i < cnt; i += shares)
+                o += sc[i] * float4(*(device const vec<T, 4>*)(vc + at(s0 + i) + 4 * g));
+        threadgroup_barrier(mem_flags::mem_threadgroup); // sc is rewritten next chunk
+    }
+    if (share < shares) *(threadgroup float4*)(pv + 4 * tid) = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (share == 0) {
+        for (uint j = 1; j < shares; j++) o += *(threadgroup float4*)(pv + 4 * (j * groups + g));
+        device float* out = part + (ulong(tg.x) * p.n_parts + tg.y) * (hd + 2);
+        if (p.n_parts == 1)
+            *(device packed_float4*)(res + ulong(tg.x) * hd + 4 * g) = o / l;
+        else
+            *(device packed_float4*)(out + 2 + 4 * g) = o;
+    }
+    if (tid == 0 && p.n_parts > 1) {
+        device float* out = part + (ulong(tg.x) * p.n_parts + tg.y) * (hd + 2);
+        out[0] = m;
+        out[1] = l;
+    }
+}
+
+#define ATTENTION_SPARSE(NAME, T)                                                             \
+kernel void NAME(device const float* q [[buffer(0)]], device const T* kc [[buffer(1)]],      \
+                 device const T* vc [[buffer(2)]], device float* part [[buffer(3)]],         \
+                 constant SparseAttnParams& p [[buffer(4)]], device float* res [[buffer(5)]], \
+                 device const uint* sel [[buffer(6)]],                                        \
+                 uint2 tg [[threadgroup_position_in_grid]],                                   \
+                 uint tid [[thread_index_in_threadgroup]],                                    \
+                 uint2 tgs [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
+                 uint sg [[simdgroup_index_in_threadgroup]]) {                                \
+    threadgroup float sc[ATTN_CHUNK];                                                         \
+    threadgroup float pv[ATTN_CHUNK * 2];                                                     \
+    threadgroup float red[32];                                                                \
+    attention_sparse_impl<T>(q, kc, vc, part, res, sel, p, sc, pv, red, tg, tid, tgs.x, lane, sg); \
+}
+
+ATTENTION_SPARSE(attention_sparse_f32, float)
+ATTENTION_SPARSE(attention_sparse_f16, half)

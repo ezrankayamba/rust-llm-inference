@@ -126,10 +126,12 @@ fn qwen4_session_rewinds_its_recurrent_state() {
     }
 }
 
-/// Qwen4 on Metal, token by token and batched: its three DeltaNet layers (with the n-gram
-/// embedding) over the whole prompt, the CPU running the attention layer, and every layer over
-/// the 11 tokens its attention takes whole (past them the indexer picks blocks, which only the
-/// CPU does yet), against the CPU.
+/// Qwen4 on Metal past the 11 tokens its attention takes whole (from there each query attends
+/// to the key blocks the indexer picks): token by token, as one pass, and as passes of 10 tokens
+/// (the second starts dense and turns sparse within the pass), on every layer and on the
+/// DeltaNet layers alone (the CPU running the attention layer), against the reference; and
+/// every prompt length token by token and as one pass against the CPU, since only the last
+/// row's attention reaches the logits.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn qwen4_on_metal_matches_the_cpu() {
@@ -140,33 +142,45 @@ fn qwen4_on_metal_matches_the_cpu() {
         rli_models::backend::attach_incomplete(&mut engine.model, layers).expect("attach");
         engine
     };
-    let run = |engine: &Engine, tokens: &[u32], batched: bool| {
+    // Passes of `split` tokens; 0 is a token at a time.
+    let run = |engine: &Engine, tokens: &[u32], split: usize| {
         let mut sess = engine.new_session(256);
-        if batched {
-            return engine.model.forward_batch(&mut sess, tokens, true);
+        if split == 0 {
+            let mut logits = None;
+            for (i, &t) in tokens.iter().enumerate() {
+                logits = engine.model.forward(&mut sess, t, i + 1 == tokens.len());
+            }
+            return logits.expect("logits");
         }
         let mut logits = None;
-        for (i, &t) in tokens.iter().enumerate() {
-            logits = engine.model.forward(&mut sess, t, i + 1 == tokens.len());
+        for (i, part) in tokens.chunks(split).enumerate() {
+            let last = (i + 1) * split >= tokens.len();
+            logits = engine.model.forward_batch(&mut sess, part, last);
         }
-        logits
+        logits.expect("logits")
     };
     let cpu = load(0);
     let tokens = cpu.tokenizer.encode(PROMPT, cpu.tokenizer.add_bos, true);
-    for batched in [false, true] {
-        let got = run(&load(3), &tokens, batched).expect("logits");
-        assert_matches_reference("tiny_qwen4", &got);
-        let want = run(&cpu, &tokens[..11], batched).expect("logits");
-        let got = run(&load(4), &tokens[..11], batched).expect("logits");
-        let err = got
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            err < 1e-4,
-            "every layer, batched={batched}: max |diff| = {err}"
-        );
+    assert!(tokens.len() > 11, "the prompt must reach sparse attention");
+    let (three, four) = (load(3), load(4));
+    for split in [0, tokens.len(), 10] {
+        assert_matches_reference("tiny_qwen4", &run(&three, &tokens, split));
+        assert_matches_reference("tiny_qwen4", &run(&four, &tokens, split));
+    }
+    for len in 2..=tokens.len() {
+        for split in [0, len] {
+            let got = run(&four, &tokens[..len], split);
+            let want = run(&cpu, &tokens[..len], split);
+            let err = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                err < 1e-4,
+                "{len} tokens, split={split}: max |diff| = {err}"
+            );
+        }
     }
 }
 
