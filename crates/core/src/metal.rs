@@ -294,7 +294,7 @@ pub fn wrapped_len(span: &Range<usize>) -> usize {
 }
 
 /// Units further apart than this go in separate buffers rather than wrapping the gap.
-const MAX_GAP: usize = 64 << 20;
+pub const MAX_GAP: usize = 64 << 20;
 
 /// Groups `units` (file byte ranges, each kept whole) into the page-rounded spans [`Gpu::new`]
 /// wraps as buffers: in file order, a span grows while it stays within `max` bytes and the next

@@ -1160,9 +1160,28 @@ fn span(weights: &[&Weight]) -> Range<usize> {
     start..end.max(start)
 }
 
-/// The file ranges the GPU wraps when the first `n` layers are offloaded: one per layer and
-/// file (so a stacked expert tensor is never split across buffers; a split model can have a
-/// layer's tensors in two files) and the output head with all of them.
+/// The file byte ranges covering `weights`: runs of them in file order, a new run where the
+/// gap to the next exceeds [`rli_core::metal::MAX_GAP`], so a layer whose tensors are far
+/// apart (Qwen4's files mix every layer's small tensors, and put the n-gram table between a
+/// layer's experts) doesn't wrap what lies between them.
+fn runs(weights: &[&Weight]) -> Vec<Range<usize>> {
+    let mut sorted = weights.to_vec();
+    sorted.sort_by_key(|w| w.offset);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for w in sorted {
+        let r = span(&[w]);
+        match out.last_mut() {
+            Some(l) if r.start <= l.end + rli_core::metal::MAX_GAP => l.end = l.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The file ranges the GPU wraps when the first `n` layers are offloaded: per layer and file,
+/// the [`runs`] of its tensors (so a stacked expert tensor, or experts at a stride, are never
+/// split across buffers; a split model can have a layer's tensors in two files), and the
+/// output head with all of them.
 fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
     // Matrices made at load are past the files' end, in a buffer of their own.
     let files: Vec<Range<usize>> = model
@@ -1177,13 +1196,13 @@ fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
         .flat_map(|w| {
             files
                 .iter()
-                .map(|f| {
+                .flat_map(|f| {
                     let inside: Vec<&Weight> = w
                         .iter()
                         .copied()
                         .filter(|w| f.contains(&w.offset))
                         .collect();
-                    span(&inside)
+                    runs(&inside)
                 })
                 .collect::<Vec<_>>()
         })
@@ -1191,13 +1210,13 @@ fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
     if n == model.cfg.n_layer {
         // Within one file each (a split model's head and its hyper-connection may not be).
         let head = head_weights(model);
-        units.extend(files.iter().filter_map(|f| {
+        units.extend(files.iter().flat_map(|f| {
             let inside: Vec<&Weight> = head
                 .iter()
                 .copied()
                 .filter(|w| f.contains(&w.offset))
                 .collect();
-            (!inside.is_empty()).then(|| span(&inside))
+            runs(&inside)
         }));
     }
     units
