@@ -1392,8 +1392,10 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
             }
         }
     }
-    let mapped = model.gguf().mapped_bytes();
-    let mut gpu = Gpu::with_owned(mapped, &model.owned, &ranges).map_err(BackendError)?;
+    let g = model.gguf();
+    let mut files = g.files();
+    files.push((g.data_len(), &model.owned));
+    let mut gpu = Gpu::with_files(&files, &ranges).map_err(BackendError)?;
     for w in weights.iter().filter(|w| w.ty == GgmlType::NVFP4) {
         gpu.set_scale(w.offset, w.scale);
     }

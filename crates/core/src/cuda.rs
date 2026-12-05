@@ -354,16 +354,13 @@ impl Gpu {
     /// Opens device 0, compiles the kernels and copies the byte `ranges` (offset, len) of
     /// `mapped` (the model file) into VRAM. Matvecs may only read weights inside those ranges.
     pub fn new(mapped: &[u8], ranges: &[(usize, usize)]) -> Result<Self, String> {
-        Self::with_owned(mapped, &[], ranges)
+        Self::with_files(&[(0, mapped)], ranges)
     }
 
-    /// [`Gpu::new`] where offsets from `mapped.len()` on are in `owned`: matrices the loader
-    /// made (DeepSeek's transposed `k_b`), addressed past the end of the file.
-    pub fn with_owned(
-        mapped: &[u8],
-        owned: &[u8],
-        ranges: &[(usize, usize)],
-    ) -> Result<Self, String> {
+    /// [`Gpu::new`] over several `files`, each with the offset it starts at, in increasing
+    /// order: the shards of a split model, and after them the matrices the loader made
+    /// (DeepSeek's transposed `k_b`). A range lies within one file.
+    pub fn with_files(files: &[(usize, &[u8])], ranges: &[(usize, usize)]) -> Result<Self, String> {
         // cudarc panics on first use if a library is missing; probe so that becomes an error.
         // SAFETY: only attempts to load the driver/NVRTC libraries (running their initializers),
         // which cudarc would do anyway on first use.
@@ -567,18 +564,18 @@ impl Gpu {
         ranges.dedup();
         let mut placed = Vec::with_capacity(ranges.len());
         let mut total = 0;
-        let (file, end) = (mapped.len(), mapped.len() + owned.len());
+        let file_of = |off: usize| files.partition_point(|&(base, _)| base <= off) - 1;
         for &(file_off, len) in &ranges {
-            assert!(file_off + len <= end, "weight range out of file");
+            let (base, bytes) = files[file_of(file_off)];
             assert!(
-                file_off >= file || file_off + len <= file,
-                "a range across the file's end"
+                file_off + len <= base + bytes.len(),
+                "weight range out of its file"
             );
             // Ranges that touch or overlap in the file stay together, so a stack of experts
             // keeps its stride on the device.
             let last: Option<&mut Placed> = placed.last_mut();
             let p = match last {
-                Some(p) if p.file_off + p.len >= file_off && file_off != file => {
+                Some(p) if p.file_off + p.len >= file_off && file_off != base => {
                     p.len = p.len.max(file_off + len - p.file_off);
                     p
                 }
@@ -603,10 +600,8 @@ impl Gpu {
             .alloc_zeros::<u8>(total + WEIGHT_SLACK)
             .map_err(err("allocate weight arena"))?;
         for p in &placed {
-            let src = match p.file_off.checked_sub(file) {
-                Some(at) => &owned[at..at + p.len],
-                None => &mapped[p.file_off..p.file_off + p.len],
-            };
+            let (base, bytes) = files[file_of(p.file_off)];
+            let src = &bytes[p.file_off - base..p.file_off - base + p.len];
             stream
                 .memcpy_htod(src, &mut weights.slice_mut(p.dev_off..p.dev_off + p.len))
                 .map_err(err("upload weights"))?;

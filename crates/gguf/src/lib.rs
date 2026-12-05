@@ -471,12 +471,6 @@ impl Gguf {
         self.maps.len() > 1
     }
 
-    /// The whole mapped file, for backends that wrap it zero-copy (e.g. Metal shared buffers).
-    /// Only the first file of a split model, whose other tensors are past its end.
-    pub fn mapped_bytes(&self) -> &[u8] {
-        &self.maps[0]
-    }
-
     /// A tensor viewed as a `rows x cols` matrix, flattening all dims past the first into rows.
     pub fn matrix(&self, name: &str) -> Result<QMatrix<'_>> {
         let t = self
@@ -535,7 +529,7 @@ mod tests {
         assert_eq!((m.rows, m.cols, m.ty), (2, 32, GgmlType::Q8_0));
         assert_eq!(
             m.data.as_ptr() as usize % 32,
-            g.mapped_bytes().as_ptr() as usize % 32
+            g.files()[0].1.as_ptr() as usize % 32
         );
         std::fs::remove_file(path).unwrap();
     }
@@ -570,7 +564,7 @@ mod tests {
         assert_eq!(g.f32_vec("b").unwrap(), [3.0, 4.0, 5.0]);
         assert_eq!(g.f32_vec("c").unwrap(), [6.0]);
         let (b, c) = (g.tensor("b").unwrap().offset, g.tensor("c").unwrap().offset);
-        assert!(b > g.mapped_bytes().len() && c > b && c < g.data_len());
+        assert!(b > g.files()[0].1.len() && c > b && c < g.data_len());
         assert_eq!(g.bytes(c, 4), 6.0f32.to_le_bytes());
     }
 

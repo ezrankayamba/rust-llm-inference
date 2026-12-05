@@ -1,6 +1,7 @@
 //! A model split into several files (llama.cpp's `-0000N-of-0000M.gguf` shards) gives exactly
-//! the logits of the same model in one file, on the CPU and on Metal, where its weights are
-//! wrapped per file (and, capped, across several buffers within a file).
+//! the logits of the same model in one file, on the CPU, on Metal, where its weights are
+//! wrapped per file (and, capped, across several buffers within a file), and on CUDA, which
+//! uploads them from each file.
 
 use rli_gguf::Gguf;
 use rli_gguf::writer::Writer;
@@ -103,6 +104,26 @@ fn split_model_matches_one_file_on_metal() {
                 run(&capped, batched),
                 want,
                 "{n} layers capped, batched={batched}"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+#[test]
+fn split_model_matches_one_file_on_cuda() {
+    let paths = split("split-cuda", 3);
+    let layers = load(&PathBuf::from(FIXTURE)).cfg.n_layer;
+    for n in [layers, 1] {
+        let mut one = load(&PathBuf::from(FIXTURE));
+        rli_models::backend::attach(&mut one, n).expect("attach one file");
+        let mut three = load(&paths[0]);
+        rli_models::backend::attach(&mut three, n).expect("attach three files");
+        for batched in [true, false] {
+            assert_eq!(
+                run(&three, batched),
+                run(&one, batched),
+                "{n} layers, batched={batched}"
             );
         }
     }
