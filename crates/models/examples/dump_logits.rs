@@ -31,7 +31,7 @@ fn main() {
             .collect::<Vec<_>>()
             .join(",")
     );
-    let mut sess = engine.new_session(4096);
+    let mut sess = engine.new_session(tokens.len().max(4096));
     let logits = if a[4..].iter().any(|f| f == "--per-token") {
         let mut last = None;
         for (i, &t) in tokens.iter().enumerate() {
