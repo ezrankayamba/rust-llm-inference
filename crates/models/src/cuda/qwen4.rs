@@ -4,16 +4,21 @@
 //! head) and conv inputs stay on the GPU between passes; the n-gram embedding's table rows are
 //! gathered on the CPU and uploaded.
 //!
-//! Not yet: attention past `top_k` positions, where each query attends only to the key blocks
-//! its indexer picks, and starting a pass before what the state has taken in.
+//! An attention layer with an indexer keeps its keys (each position's, and each complete
+//! block's, pooled) on the GPU too; past `top_k` positions each query attends to the blocks
+//! they pick, as on the CPU. The recurrent state is copied to the host whenever the CPU's state
+//! takes a checkpoint, and a pass that starts before what the state has taken in starts from
+//! the copy at its position (what is indexed by position, the KV cache and the indexer's keys,
+//! is simply written again).
 
 use super::{Cuda, Fed, Kv, SCORE_BUDGET, Scratch, experts_of, gpu_routes, mm_each, moe};
 use crate::backend::BackendError;
 use crate::config::Qwen4 as Config4;
-use crate::model::qwen4::{HcMix, Mixer, Weights};
+use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
 use crate::model::{Ffn, Model, Weight, expert_strides};
 use rli_core::cuda::{
-    At, AttnParams, Batch, DeltaShape, Gpu, GpuBuf, Heads, MOE_MAX_EXPERTS, RopeArgs,
+    At, AttnParams, Batch, Blocks, DeltaShape, Gpu, GpuBuf, GpuIds, Heads, MOE_MAX_EXPERTS,
+    RopeArgs,
 };
 use std::any::Any;
 use std::sync::Mutex;
@@ -31,7 +36,15 @@ enum Mixer4 {
     Attn {
         q_norm: GpuBuf,
         k_norm: GpuBuf,
+        /// The indexer's query and key norms.
+        index: Option<(GpuBuf, GpuBuf)>,
     },
+}
+
+/// What a session's indexer keys take: a key's length, and each layer's positions per block.
+struct IndexShape {
+    dim: usize,
+    ratio: Vec<usize>,
 }
 
 struct Ple4 {
@@ -54,6 +67,7 @@ pub(super) struct Q4Gpu {
     layers: Vec<Layer4>,
     /// The output's hyper-connection norm, when every layer is offloaded.
     out_hc: Option<GpuBuf>,
+    index: IndexShape,
     /// Allocated for the longest pass seen.
     scratch: Mutex<Option<(Scratch, Bufs)>>,
 }
@@ -85,6 +99,9 @@ struct Bufs {
     ba: GpuBuf,
     emb: GpuBuf,
     val: GpuBuf,
+    /// The indexer's queries, and the key blocks each keeps.
+    qi: GpuBuf,
+    sel: GpuIds,
 }
 
 impl Bufs {
@@ -108,8 +125,16 @@ impl Bufs {
             ba: gpu.alloc(cap * 2 * q.n_v),
             emb: gpu.alloc(cap * n_in),
             val: gpu.alloc(cap * d),
+            qi: gpu.alloc((cap * q.idx_heads * q.idx_dim).max(1)),
+            sel: gpu.alloc_ids((cap * keep_blocks(q).unwrap_or(0)).max(1)),
         }
     }
+}
+
+/// The key blocks a query keeps: the most any layer's `top_k` holds.
+fn keep_blocks(q: &Config4) -> Option<usize> {
+    let ratios = q.ratio.iter().zip(&q.recurrent).filter(|(_, rec)| !**rec);
+    ratios.map(|(&r, _)| q.top_k / r).max()
 }
 
 /// A session's state on the GPU: the attention layers' KV cache, each DeltaNet layer's state
@@ -117,9 +142,67 @@ impl Bufs {
 pub(super) struct State4 {
     kv: Kv,
     delta: Vec<Option<(GpuBuf, GpuBuf)>>,
+    /// Each indexed layer's keys, a row per position and per complete block.
+    index: Vec<Option<(GpuBuf, GpuBuf)>>,
+    /// Every query's score of every block, in a pass that picks blocks.
+    scores: Option<GpuBuf>,
     ple_tail: Option<GpuBuf>,
     /// Positions taken in.
     done: usize,
+    /// Copies of the recurrent buffers (`recurrent`'s order) at earlier positions, oldest first.
+    checkpoints: Vec<(usize, Vec<Vec<f32>>)>,
+}
+
+impl State4 {
+    /// The buffers a checkpoint copies: each DeltaNet layer's state and conv tail, and the
+    /// n-gram conv's tail.
+    fn recurrent(&mut self) -> impl Iterator<Item = &mut GpuBuf> {
+        let delta = self.delta.iter_mut().flatten().flat_map(|(s, t)| [s, t]);
+        delta.chain(&mut self.ple_tail)
+    }
+
+    /// Copies the recurrent state at `done`, keeping the latest [`CHECKPOINTS`], as
+    /// `qwen4::State::checkpoint` does.
+    pub(super) fn checkpoint(&mut self, gpu: &Gpu) {
+        if self.checkpoints.last().is_some_and(|c| c.0 == self.done) {
+            return;
+        }
+        if self.checkpoints.len() == CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        let copy = self.recurrent().map(|b| {
+            let mut v = vec![0.0; b.len()];
+            gpu.read(b, &mut v);
+            v
+        });
+        let copy = copy.collect();
+        self.checkpoints.push((self.done, copy));
+    }
+
+    /// Goes back to the checkpoint at `pos` (or to the start), the one the CPU's state went
+    /// back to, dropping those after it.
+    fn rewind(&mut self, gpu: &Gpu, pos: usize) {
+        assert!(
+            pos < self.done,
+            "a pass at {pos} past the {} taken in",
+            self.done
+        );
+        self.checkpoints.retain(|c| c.0 <= pos);
+        let saved = match self.checkpoints.pop() {
+            Some((at, saved)) if at == pos => Some((at, saved)),
+            None if pos == 0 => None,
+            _ => panic!("no checkpoint of Qwen4's state on CUDA at {pos}"),
+        };
+        let data = saved.as_ref().map(|s| s.1.as_slice());
+        for (i, b) in self.recurrent().enumerate() {
+            match data {
+                Some(d) => gpu.write(b, &d[i]),
+                None => gpu.write(b, &vec![0.0; b.len()]),
+            }
+        }
+        self.checkpoints.extend(saved);
+        self.done = pos;
+    }
 }
 
 pub(super) fn new_state(cu: &Cuda, max_ctx: usize) -> State4 {
@@ -137,6 +220,19 @@ pub(super) fn new_state(cu: &Cuda, max_ctx: usize) -> State4 {
             Mixer4::Attn { .. } => None,
         })
         .collect();
+    let ix = &q4.index;
+    let index = q4
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(l, layer)| match layer.mixer {
+            Mixer4::Attn { index: Some(_), .. } => Some((
+                cu.gpu.alloc(max_ctx * ix.dim),
+                cu.gpu.alloc((max_ctx / ix.ratio[l]).max(1) * ix.dim),
+            )),
+            _ => None,
+        })
+        .collect();
     let ple_tail = q4.layers.iter().find_map(|l| l.ple.as_ref());
     State4 {
         kv: Kv {
@@ -148,8 +244,11 @@ pub(super) fn new_state(cu: &Cuda, max_ctx: usize) -> State4 {
             max_ctx,
         },
         delta,
+        index,
+        scores: None,
         ple_tail: ple_tail.map(|p| cu.gpu.alloc(p.tail)),
         done: 0,
+        checkpoints: Vec::new(),
     }
 }
 
@@ -174,7 +273,12 @@ pub(super) fn layer_weights(w: &Weights) -> Vec<Vec<&Weight>> {
             let mut v = vec![&l.hc_attn.down, &l.hc_attn.up, &l.hc_ffn.down, &l.hc_ffn.up];
             match &l.mixer {
                 Mixer::Delta(d) => v.extend([&d.qkvz, &d.ba, &d.out]),
-                Mixer::Attn(a) => v.extend([&a.wq, &a.wk, &a.wv, &a.wo]),
+                Mixer::Attn(a) => {
+                    v.extend([&a.wq, &a.wk, &a.wv, &a.wo]);
+                    if let Some(ix) = &a.indexer {
+                        v.extend([&ix.q, &ix.k]);
+                    }
+                }
             }
             if let Some(p) = &l.ple {
                 v.extend([&p.key, &p.value]);
@@ -239,6 +343,8 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
                 Mixer::Attn(a) => Mixer4::Attn {
                     q_norm: gpu.upload(&a.q_norm),
                     k_norm: gpu.upload(&a.k_norm),
+                    index: (a.indexer.as_ref())
+                        .map(|ix| (gpu.upload(&ix.q_norm), gpu.upload(&ix.k_norm))),
                 },
             },
             ple: l.ple.as_ref().zip(q.ple.as_ref()).map(|(p, pc)| Ple4 {
@@ -254,6 +360,10 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
     Ok(Q4Gpu {
         layers,
         out_hc: (n == c.n_layer).then(|| gpu.upload(&w.out_hc.norm)),
+        index: IndexShape {
+            dim: q.idx_dim,
+            ratio: q.ratio.clone(),
+        },
         scratch: Mutex::new(None),
     })
 }
@@ -272,10 +382,9 @@ pub(super) fn forward(
     let st: &mut State4 = state
         .downcast_mut()
         .expect("state created by this accelerator");
-    assert_eq!(
-        pos, st.done,
-        "Qwen4 on CUDA can't yet go back in its recurrent state"
-    );
+    if pos != st.done {
+        st.rewind(&cu.gpu, pos);
+    }
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
     let n = xs.len() / (q.hc * c.n_embd);
@@ -285,18 +394,16 @@ pub(super) fn forward(
         pos + n - 1,
         st.kv.max_ctx
     );
-    let w = model.qwen4.as_deref().expect("Qwen4 weights");
-    for (l, layer) in w.layers[..q4.len()].iter().enumerate() {
-        if let Mixer::Attn(a) = &layer.mixer
-            && a.indexer.is_some()
-        {
-            let ratio = q.ratio[l];
-            assert!(
-                (pos + n) / ratio <= q.top_k / ratio,
-                "Qwen4's sparse attention past {} positions has no CUDA kernel yet",
-                q.top_k
-            );
-        }
+    // The indexer's scores, for the layers whose queries pick blocks.
+    let need = pos + n;
+    let scores = (st.index.iter().enumerate())
+        .filter(|(l, ix)| ix.is_some() && need / q.ratio[*l] > q.top_k / q.ratio[*l])
+        .map(|(l, _)| n * (need / q.ratio[l]))
+        .max()
+        .unwrap_or(0);
+    let have = st.scores.as_ref().map_or(0, |s| s.len());
+    if have < scores {
+        st.scores = Some(cu.gpu.alloc(scores.max(2 * have)));
     }
     // A chunk's attention scores, as `Cuda::forward_batch` sizes them.
     let per_token = c.n_head * st.kv.max_ctx;
@@ -429,22 +536,39 @@ fn run(
                 b.delta_net(qkv, z, ch + vd, ba, dt_bias, a, norm, sm, o, n, shape);
                 mm_each(b, s, &[&dl.out], o, &[out], n, int8, Fed::No);
             }
-            (Mixer::Attn(a), Mixer4::Attn { q_norm, k_norm }) => {
+            (
+                Mixer::Attn(a),
+                Mixer4::Attn {
+                    q_norm,
+                    k_norm,
+                    index,
+                },
+            ) => {
                 let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
                 let (q_dim, kv_dim) = (nh * hd, nkv * hd);
+                let (di, ih, ratio) = (q.idx_dim, q.idx_heads, q.ratio[l]);
                 let (kc, vc) = (&st.kv.k[l], &st.kv.v[l]);
-                let (qg, qs) = (At(&bf.a, 0), At(&s.q, 0));
-                let (k, v) = (At(kc, pos * kv_dim), At(vc, pos * kv_dim));
-                mm_each(
-                    b,
-                    s,
-                    &[&a.wq, &a.wk, &a.wv],
-                    xb,
-                    &[qg, k, v],
+                let indexer = (a.indexer.as_ref().zip(index.as_ref())).zip(st.index[l].as_ref());
+                let blk = Blocks {
                     n,
-                    int8,
-                    Fed::No,
-                );
+                    pos,
+                    ratio,
+                    keep: q.top_k / ratio,
+                };
+                // Past `top_k` positions, each query attends to the blocks the indexer picks.
+                let sparse = indexer.is_some() && blk.stride() > blk.keep;
+                let (qg, qs, qi) = (At(&bf.a, 0), At(&s.q, 0), At(&bf.qi, 0));
+                let (k, v) = (At(kc, pos * kv_dim), At(vc, pos * kv_dim));
+                let (mut mats, mut outs) = (vec![&a.wq, &a.wk, &a.wv], vec![qg, k, v]);
+                if let Some(((ix, _), (raw, _))) = indexer {
+                    mats.push(&ix.k);
+                    outs.push(At(raw, pos * di));
+                    if sparse {
+                        mats.push(&ix.q);
+                        outs.push(qi);
+                    }
+                }
+                mm_each(b, s, &mats, xb, &outs, n, int8, Fed::No);
                 // Each head's query out of its [query | gate] row.
                 let gated = Heads {
                     row: 2 * q_dim,
@@ -471,6 +595,28 @@ fn run(
                     store: None,
                 };
                 b.norm_rope(qs, k, q_norm, k_norm, eps, &rope);
+                if let Some(((_, (iq_norm, ik_norm)), (raw, blocks))) = indexer {
+                    // The blocks this pass completes; they are kept while every one is attended to.
+                    let first = pos / ratio;
+                    if blk.stride() > first {
+                        let count = blk.stride() - first;
+                        let rope = (c.rope_dim, c.rope_theta);
+                        b.index_pool(raw, ik_norm, blocks, first, count, ratio, di, rope, eps);
+                    }
+                    if sparse {
+                        b.rmsnorm(qi, qi, iq_norm, n * ih, di, eps, None, None);
+                        let r = RopeArgs {
+                            n_heads: ih,
+                            n_heads2: 0,
+                            head_dim: di,
+                            ..rope
+                        };
+                        b.rope(qi, qi, &r);
+                        let scores = st.scores.as_ref().expect("reserved for the pass");
+                        b.index_scores(qi, blocks, scores, blk, ih, di);
+                        b.index_topk(scores, &bf.sel, blk);
+                    }
+                }
                 let p = AttnParams {
                     n_head: nh as u32,
                     n_kv: nkv as u32,
@@ -483,8 +629,12 @@ fn run(
                     half: int8,
                     pos_dev: None,
                 };
-                b.attention(&s.q, kc, vc, &s.att, &st.kv.scores, &p, None, None);
                 let att = At(&s.att, 0);
+                if sparse {
+                    b.attention_sparse(qs, kc, vc, att, &st.kv.scores, &bf.sel, &p, blk);
+                } else {
+                    b.attention(&s.q, kc, vc, &s.att, &st.kv.scores, &p, None, None);
+                }
                 let gate = Heads { off: hd, ..gated };
                 b.mul_sigmoid_heads(att, qg, gate, n, nh, hd);
                 mm_each(b, s, &[&a.wo], att, &[out], n, int8, Fed::No);

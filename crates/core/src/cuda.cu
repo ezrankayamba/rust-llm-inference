@@ -4138,4 +4138,266 @@ extern "C" __global__ void ple_gate(const float* key, ulong k_off, const float* 
     const float* v = value + v_off + (ulong)(blockIdx.x / hc) * d;
     for (uint i = threadIdx.x; i < d; i += blockDim.x) gated[g_off + at + i] = v[i] * g;
 }
+
+// ---- Qwen4's sparse attention (QSA): the indexer's key blocks, their scores, the top blocks,
+// and attention over the positions of the blocks a query keeps (metal.metal's, translated) ----
+
+// Block first + blockIdx.x's key: the mean of its `ratio` positions' raw keys, normed by `w` and
+// rotated (NeoX) to the block's first position, as the CPU does.
+extern "C" __global__ void index_pool(const float* raw, const float* w, float* blocks, uint first,
+                                      uint ratio, uint di, uint rope_dim, float theta, float eps) {
+    __shared__ float red[32];
+    uint b = first + blockIdx.x;
+    const float* r = raw + (ulong)b * ratio * di;
+    auto mean = [&](uint d) {
+        float m = 0;
+        for (uint j = 0; j < ratio; j++) m += r[j * di + d];
+        return m / (float)ratio;
+    };
+    float s = 0;
+    for (uint d = threadIdx.x; d < di; d += blockDim.x) {
+        float m = mean(d);
+        s += m * m;
+    }
+    s = block_sum(s, red);
+    float scale = 1.0f / sqrtf(s / (float)di + eps);
+    float* o = blocks + (ulong)b * di;
+    uint half_dim = rope_dim / 2;
+    for (uint d = threadIdx.x; d < di; d += blockDim.x) {
+        if (d >= half_dim && d < rope_dim) continue;  // rotated with its partner
+        float x0 = mean(d) * scale * w[d];
+        if (d >= rope_dim) {
+            o[d] = x0;
+            continue;
+        }
+        float x1 = mean(d + half_dim) * scale * w[d + half_dim];
+        float freq = powf(theta, -2.0f * (float)d / (float)rope_dim);
+        float sn, c;
+        sincosf((float)(b * ratio) * freq, &sn, &c);
+        o[d] = x0 * c - x1 * sn;
+        o[d + half_dim] = x0 * sn + x1 * c;
+    }
+}
+
+// scores[t * stride + b]: query t's score of key block b (x), the sum over the indexer's heads
+// of max(q_h . block, 0), scaled; -inf for blocks not complete at the query's position.
+extern "C" __global__ void index_scores(const float* q, ulong q_off, const float* blocks,
+                                        float* scores, uint pos, uint ratio, uint stride,
+                                        uint heads, uint di, float scale) {
+    uint b = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (b >= stride) return;
+    float* out = scores + (ulong)t * stride + b;
+    if (b >= (pos + t + 1) / ratio) {
+        *out = NEG_INF;
+        return;
+    }
+    const float4* k = (const float4*)(blocks + (ulong)b * di);
+    const float4* qt = (const float4*)(q + q_off + (ulong)t * heads * di);
+    float s = 0;
+    for (uint h = 0; h < heads; h++) {
+        float4 a = make_float4(0, 0, 0, 0);
+        for (uint d = 0; d < di / 4; d++) {
+            float4 x = qt[h * (di / 4) + d], y = k[d];
+            a.x += x.x * y.x;
+            a.y += x.y * y.y;
+            a.z += x.z * y.z;
+            a.w += x.w * y.w;
+        }
+        s += fmaxf(a.x + a.y + a.z + a.w, 0.0f);
+    }
+    *out = s * scale;
+}
+
+// An order-preserving map of floats to unsigned integers (-0 below +0, as Rust's total_cmp).
+__device__ inline uint order_key(float f) {
+    uint u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ inline uint warp_scan(uint v) {
+    uint lane = threadIdx.x % 32;
+    for (uint o = 1; o < 32; o <<= 1) {
+        uint t = __shfl_up_sync(0xffffffffu, v, o);
+        if (lane >= o) v += t;
+    }
+    return v;
+}
+
+// The sum of v over the threads before this one (blockDim.x a multiple of 32).
+__device__ inline uint block_scan(uint v, uint* sums) {
+    uint lane = threadIdx.x % 32, warp = threadIdx.x / 32, n_warps = blockDim.x / 32;
+    uint incl = warp_scan(v);
+    if (lane == 31) sums[warp] = incl;
+    __syncthreads();
+    if (warp == 0) {
+        uint s = lane < n_warps ? sums[lane] : 0;
+        sums[32 + lane] = warp_scan(s) - s;
+    }
+    __syncthreads();
+    uint r = sums[32 + warp] + incl - v;
+    __syncthreads();
+    return r;
+}
+
+// A block per query t: the `keep` best of its complete blocks, best score first and the lower
+// block first among equal scores (the CPU's order), written to sel[t * keep..] in block order;
+// every block while there are no more than `keep`. The keep-th best score is found 4 bits at a
+// time (radix select), then each thread writes its share of the blocks in order.
+extern "C" __global__ void index_topk(const float* scores, uint* sel, uint pos, uint ratio,
+                                      uint stride, uint keep) {
+    __shared__ uint hist[16];
+    __shared__ uint pick[2];
+    __shared__ uint sums[64];
+    uint t = blockIdx.x, tid = threadIdx.x, tgs = blockDim.x;
+    uint nv = (pos + t + 1) / ratio;
+    uint* out = sel + (ulong)t * keep;
+    if (nv <= keep) {
+        for (uint i = tid; i < nv; i += tgs) out[i] = i;
+        return;
+    }
+    const float* row = scores + (ulong)t * stride;
+    uint prefix = 0, mask = 0, want = keep;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        if (tid < 16) hist[tid] = 0;
+        __syncthreads();
+        for (uint i = tid; i < nv; i += tgs) {
+            uint k = order_key(row[i]);
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 15], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint above = 0;
+            for (int bin = 15; bin >= 0; bin--) {
+                uint c = hist[bin];
+                if (above + c >= want) {
+                    pick[0] = (uint)bin;
+                    pick[1] = want - above;
+                    break;
+                }
+                above += c;
+            }
+        }
+        __syncthreads();
+        prefix |= pick[0] << shift;
+        mask |= 15u << shift;
+        want = pick[1];
+        __syncthreads();  // pick and hist are rewritten next round
+    }
+    // `prefix` is the keep-th best key; the first `want` blocks with it are kept.
+    uint per = (nv + tgs - 1) / tgs, lo = min(nv, tid * per), hi = min(nv, lo + per);
+    uint eq = 0, gt = 0;
+    for (uint i = lo; i < hi; i++) {
+        uint k = order_key(row[i]);
+        eq += k == prefix;
+        gt += k > prefix;
+    }
+    uint eq_before = block_scan(eq, sums);
+    uint take = want > eq_before ? min(want - eq_before, eq) : 0;
+    uint at = block_scan(gt + take, sums);
+    for (uint i = lo; i < hi; i++) {
+        uint k = order_key(row[i]);
+        if (k > prefix || (k == prefix && take > 0)) {
+            take -= k == prefix;
+            out[at++] = i;
+        }
+    }
+}
+
+#define SPARSE_CHUNK 256
+
+// Attention of query head h of token t (blockIdx.x = t * n_head + h) over the positions of the
+// key blocks sel[t] keeps, then its incomplete block's, split into n_parts parts (blockIdx.y)
+// that `attention_merge` combines (head_dim values, the maximum, the sum), or written to `res`
+// when there is one. Online softmax over chunks of SPARSE_CHUNK positions; four dims a thread,
+// the positions dealt out over the threads that share them. Needs head_dim % 4 == 0 and
+// head_dim / 4 <= blockDim.x <= SPARSE_CHUNK / 2, a multiple of 32.
+extern "C" __global__ void attention_sparse(const float* q, ulong q_off, const float* kc,
+                                            const float* vc, float* part, float* res,
+                                            ulong res_off, const uint* sel, uint n_head,
+                                            uint n_kv, uint hd, uint pos, uint kv_dim,
+                                            float scale, uint ratio, uint keep, uint n_parts) {
+    __shared__ float sc[SPARSE_CHUNK];
+    __shared__ float4 pv[SPARSE_CHUNK / 2];
+    __shared__ float red[32];
+    uint tid = threadIdx.x, tgs = blockDim.x;
+    uint t = blockIdx.x / n_head, h = blockIdx.x % n_head;
+    uint np = pos + t + 1, nk = min(np / ratio, keep);
+    uint total = nk * ratio + np % ratio, tail = np - np % ratio;
+    uint per = (total + n_parts - 1) / n_parts;
+    uint start = min(total, blockIdx.y * per), end = min(total, start + per);
+    const uint* bl = sel + (ulong)t * keep;
+    uint kv_off = (h / (n_head / n_kv)) * hd;
+    const float* qh = q + q_off + (ulong)blockIdx.x * hd;
+    auto at = [&](uint i) {
+        uint j = i / ratio;
+        uint ps = j < nk ? bl[j] * ratio + i % ratio : tail + (i - nk * ratio);
+        return (ulong)ps * kv_dim + kv_off;
+    };
+    uint groups = hd / 4, shares = tgs / groups, g = tid % groups, share = tid / groups;
+    float m = NEG_INF, l = 0;
+    float4 o = make_float4(0, 0, 0, 0);
+    for (uint s0 = start; s0 < end; s0 += SPARSE_CHUNK) {
+        uint cnt = min((uint)SPARSE_CHUNK, end - s0);
+        float mx = NEG_INF;
+        for (uint i = tid; i < cnt; i += tgs) {
+            const float* k = kc + at(s0 + i);
+            float s = 0;
+            for (uint d = 0; d < hd; d++) s += qh[d] * k[d];
+            s *= scale;
+            sc[i] = s;
+            mx = fmaxf(mx, s);
+        }
+        mx = block_max(mx, red);
+        float mn = fmaxf(m, mx), sum = 0;
+        for (uint i = tid; i < cnt; i += tgs) {
+            float e = expf(sc[i] - mn);
+            sc[i] = e;
+            sum += e;
+        }
+        sum = block_sum(sum, red);  // its __syncthreads also orders the sc[] writes
+        float f = expf(m - mn);
+        l = l * f + sum;
+        o.x *= f;
+        o.y *= f;
+        o.z *= f;
+        o.w *= f;
+        m = mn;
+        if (share < shares)
+            for (uint i = share; i < cnt; i += shares) {
+                float4 v = *(const float4*)(vc + at(s0 + i) + 4 * g);
+                float e = sc[i];
+                o.x += e * v.x;
+                o.y += e * v.y;
+                o.z += e * v.z;
+                o.w += e * v.w;
+            }
+        __syncthreads();  // sc is rewritten next chunk
+    }
+    if (share < shares) pv[tid] = o;
+    __syncthreads();
+    if (share != 0) return;
+    for (uint j = 1; j < shares; j++) {
+        float4 v = pv[j * groups + g];
+        o.x += v.x;
+        o.y += v.y;
+        o.z += v.z;
+        o.w += v.w;
+    }
+    if (n_parts == 1) {
+        float r = 1.0f / l;
+        *(float4*)(res + res_off + (ulong)blockIdx.x * hd + 4 * g) =
+            make_float4(o.x * r, o.y * r, o.z * r, o.w * r);
+        return;
+    }
+    // A part is hd + 2 floats, so not 16-byte aligned.
+    float* out = part + ((ulong)blockIdx.x * n_parts + blockIdx.y) * (hd + 2);
+    out[4 * g] = o.x;
+    out[4 * g + 1] = o.y;
+    out[4 * g + 2] = o.z;
+    out[4 * g + 3] = o.w;
+    if (g == 0) {
+        out[hd] = m;
+        out[hd + 1] = l;
+    }
+}
 #endif  // RLI_MMA
