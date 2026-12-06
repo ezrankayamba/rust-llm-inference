@@ -2,6 +2,7 @@
 
 use crate::qdot::{self, Q8Act};
 use crate::quant::{GgmlType, dequantize_row, dot_row};
+use crate::simd;
 use rayon::prelude::*;
 
 /// Row-major matrix of `rows` x `cols` stored in `ty` encoding. Each row is `cols` contiguous
@@ -162,6 +163,22 @@ impl<'a> QMatrix<'a> {
                             for (r, row) in rows_data.chunks_exact(rb).enumerate() {
                                 let o = &mut out[r * n + t0..r * n + t0 + ac.len()];
                                 qdot::dot_rows_q8(ty, row, ac, o);
+                            }
+                        }
+                    } else if ty == GgmlType::BF16 {
+                        // Each row converted once for all the tokens, not once per token (18% of
+                        // Qwen4-35B-A3B's CPU prompt layers on an M4); summed in `dot_row`'s
+                        // 64-value chunks, so the values are the same.
+                        let mut w = vec![0f32; cols];
+                        for (o, row) in out.chunks_exact_mut(n).zip(rows_data.chunks_exact(rb)) {
+                            dequantize_row(ty, row, &mut w);
+                            for (t, v) in o.iter_mut().enumerate() {
+                                let x = &xs[t * cols..(t + 1) * cols];
+                                *v = w
+                                    .chunks(64)
+                                    .zip(x.chunks(64))
+                                    .map(|(a, b)| simd::dot(a, b))
+                                    .sum();
                             }
                         }
                     } else {
