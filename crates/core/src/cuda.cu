@@ -3615,7 +3615,9 @@ extern "C" __global__ void attention(const float* q, const float* kc, const floa
 // which `attention_merge` combines. Needs head_dim <= AP_T and a multiple of 4. Under about
 // 128 positions the second launch costs more than `attention` loses by reading in turn.
 // The context is n_pos + *posd positions; blocks past its end leave an empty part, so the
-// grid need not change every 32 positions.
+// grid need not change every 32 positions. With `ratio` (sparse attention, Qwen4) it is the
+// positions of the first min(n_pos / ratio, keep) blocks `sel` lists, in that order, then those
+// of the incomplete block (`attention_sparse`'s for one token).
 #define AP_T 256
 #define AP_G 8   // AP_T / 32: a warp per query head in the softmax
 #define AP_B 8   // reads issued together
@@ -3626,7 +3628,8 @@ extern "C" __global__ void attention(const float* q, const float* kc, const floa
 extern "C" __global__ void attention_part(const float* q, const float* kc, const float* vc,
                                           float* parts, uint n_head, uint n_kv, uint head_dim,
                                           uint n_pos, uint kv_dim, float scale,
-                                          const uint* posd) {
+                                          const uint* posd, const uint* sel, uint ratio,
+                                          uint keep) {
     __shared__ float qs[AP_G * AP_T];
     __shared__ float sc[AP_G * AP_T];
     __shared__ float ev[AP_G * 32];
@@ -3634,6 +3637,18 @@ extern "C" __global__ void attention_part(const float* q, const float* kc, const
     uint tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     uint g_n = n_head / n_kv, h0 = blockIdx.x * g_n;
     n_pos += *posd;
+    uint nk = 0, tail = 0;
+    if (ratio) {
+        nk = min(n_pos / ratio, keep);
+        tail = n_pos - n_pos % ratio;
+        n_pos = nk * ratio + n_pos % ratio;
+    }
+    // The cache row of attended position i.
+    auto row = [&](uint i) -> ulong {
+        if (!ratio) return i;
+        uint j = i / ratio;
+        return j < nk ? (ulong)sel[j] * ratio + i % ratio : tail + (i - nk * ratio);
+    };
     uint base = blockIdx.y * 32;
     if (base >= n_pos) {
         for (uint i = tid; i < g_n * (head_dim + 2); i += AP_T) {
@@ -3644,7 +3659,7 @@ extern "C" __global__ void attention_part(const float* q, const float* kc, const
         return;
     }
     uint cnt = min(32u, n_pos - base);
-    ulong kv_off = (ulong)base * kv_dim + blockIdx.x * head_dim;
+    ulong kv_off = (ulong)blockIdx.x * head_dim;
     // The block's reads of K and V are all issued here, before anything waits on one: a read
     // that is used at once makes the thread wait out the memory latency, and K, the scores'
     // softmax and V were three such waits in a row. For K, 8 threads per position (the lane)
@@ -3652,13 +3667,13 @@ extern "C" __global__ void attention_part(const float* q, const float* kc, const
     // For V, `np` threads per output value take every np-th position.
     uint n4 = head_dim / 4;
     uint np = AP_T / head_dim, d = tid % head_dim, pt = tid / head_dim;
-    const float4* k = (const float4*)(kc + kv_off + (ulong)min(lane, cnt - 1) * kv_dim);
+    const float4* k = (const float4*)(kc + kv_off + row(base + min(lane, cnt - 1)) * kv_dim);
     float4 kk[AP_B];
     for (uint j = 0; j < AP_B; j++)
         if (warp + 8 * j < n4) kk[j] = k[warp + 8 * j];
     float vv[AP_V];
     for (uint j = 0; j < AP_V; j++)
-        if (pt + j * np < cnt) vv[j] = vc[kv_off + (ulong)(pt + j * np) * kv_dim + d];
+        if (pt + j * np < cnt) vv[j] = vc[kv_off + row(base + pt + j * np) * kv_dim + d];
     for (uint i = tid; i < g_n * head_dim; i += AP_T) qs[i] = q[(ulong)h0 * head_dim + i];
     __syncthreads();
     // Scores, against four query heads at a time.
@@ -3700,7 +3715,7 @@ extern "C" __global__ void attention_part(const float* q, const float* kc, const
             for (uint p0 = pt + AP_V * np; p0 < cnt; p0 += np * AP_B) {
                 float v[AP_B];
                 for (uint j = 0; j < AP_B; j++)
-                    v[j] = vc[kv_off + (ulong)min(p0 + j * np, cnt - 1) * kv_dim + d];
+                    v[j] = vc[kv_off + row(base + min(p0 + j * np, cnt - 1)) * kv_dim + d];
                 for (uint j = 0; j < AP_B && p0 + j * np < cnt; j++)
                     for (uint i = 0; i < 4; i++)
                         o[i] += ev[(g0 + i) % AP_G * 32 + p0 + j * np] * v[j];

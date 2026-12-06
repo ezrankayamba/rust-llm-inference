@@ -3044,11 +3044,12 @@ impl<'a> Batch<'a> {
         self.launch(l, grid(b.n, TOPK_THREADS));
     }
 
-    /// Attention of `b.n` queries at positions `b.pos..` (`p.n_pos`, `n_tok`, `max_ctx` unused)
-    /// over the positions of the key blocks [`Batch::index_topk`] kept for each (`sel`), then
-    /// those of its own incomplete block, from an f32 cache. One query is split over chunks of
-    /// positions merged through `part` (at least [`Batch::attention_scratch`] f32s for
-    /// `b.pos + 1` positions); several take a block per query head.
+    /// Attention of `b.n` queries at positions `b.pos..` (`n_tok`, `max_ctx` unused; `p.n_pos`
+    /// is `b.pos + 1`) over the positions of the key blocks [`Batch::index_topk`] kept for each
+    /// (`sel`), then those of its own incomplete block, from an f32 cache. One query is split
+    /// over parts of [`ATTN_PART`] positions merged through `part` (at least
+    /// [`Batch::attention_scratch`] f32s for `b.pos + 1` positions), as dense decode is; several
+    /// take a block per query head.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_sparse(
         &mut self,
@@ -3062,6 +3063,20 @@ impl<'a> Batch<'a> {
         b: Blocks,
     ) {
         let (n_head, hd) = (p.n_head as usize, p.head_dim as usize);
+        // One query: the dense decode kernels, the query heads of a KV head scored together
+        // (`attention_sparse` read every key once per query head, at depth 4096 98 us a layer
+        // on an RTX 5090).
+        if b.n == 1
+            && p.n_head / p.n_kv <= ATTN_PART_HEADS
+            && p.head_dim <= ATTN_PART_THREADS
+            && hd.is_multiple_of(4)
+            && b.attended() <= ATTN_PART * ATTN_PART_MAX
+        {
+            assert!(q.1 == 0 && out.1 == 0 && p.pos_dev.is_none());
+            assert!(p.n_pos as usize == b.pos + 1 && b.keep <= sel.0.len());
+            self.attention_decode(q.0, k, v, out.0, part, p, None, Some((sel, b)));
+            return;
+        }
         assert!(
             hd.is_multiple_of(4) && hd / 4 <= SPARSE_THREADS as usize,
             "unsupported head_dim {hd}"
@@ -3309,7 +3324,7 @@ impl<'a> Batch<'a> {
     }
 
     /// One token's attention with the context split over blocks of [`ATTN_PART`] positions,
-    /// then merged.
+    /// then merged. With `sparse`, over the blocks it lists ([`Batch::attention_sparse`]).
     #[allow(clippy::too_many_arguments)]
     fn attention_decode(
         &mut self,
@@ -3320,17 +3335,23 @@ impl<'a> Batch<'a> {
         scores: &GpuBuf,
         p: &AttnParams<'_>,
         quant: Option<&GpuQ>,
+        sparse: Option<(&GpuIds, Blocks)>,
     ) {
         // Parts in multiples of ATTN_PART_STEP, those past the context left empty, so the
         // grid changes once in that many parts and not every ATTN_PART positions.
         let room = scores.len() / (p.n_head * (p.head_dim + 2)) as usize;
-        let n_parts = (p.n_pos as usize).div_ceil(ATTN_PART);
+        let attended = sparse.map_or(p.n_pos as usize, |(_, b)| b.attended());
+        let n_parts = attended.div_ceil(ATTN_PART);
         assert!(room >= n_parts);
         let n_parts = n_parts
             .next_multiple_of(ATTN_PART_STEP)
             .min(room)
             .min(ATTN_PART_MAX);
         let (n_pos, posd) = Self::attn_pos(p, &self.gpu.zero_id);
+        let (sel, ratio, keep) = match sparse {
+            Some((sel, b)) => (sel, b.ratio as u32, b.keep as u32),
+            None => (&self.gpu.zero_id, 0, 0),
+        };
         let mut l = self.call(self.gpu.other("attention_part"));
         l.arg(&q.0)
             .arg(&k.0)
@@ -3342,7 +3363,10 @@ impl<'a> Batch<'a> {
             .arg(&n_pos)
             .arg(&p.kv_dim)
             .arg(&p.scale)
-            .arg(&posd.0);
+            .arg(&posd.0)
+            .arg(&sel.0)
+            .arg(&ratio)
+            .arg(&keep);
         self.launch(l, grid2(p.n_kv as usize, n_parts, ATTN_PART_THREADS));
         let n_parts = n_parts as u32;
         let mut l = self.call(self.gpu.other("attention_merge"));
@@ -3394,7 +3418,7 @@ impl<'a> Batch<'a> {
             && p.head_dim.is_multiple_of(4)
             && p.n_pos as usize <= ATTN_PART * ATTN_PART_MAX
         {
-            self.attention_decode(q, k, v, out, scores, p, quant);
+            self.attention_decode(q, k, v, out, scores, p, quant, None);
             if let Some(h) = half_out {
                 self.to_f16(At(out, 0), q_len, h);
             }
