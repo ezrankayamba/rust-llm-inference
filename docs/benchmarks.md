@@ -3,7 +3,7 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
-## 2026-12-07: Qwen4-35B-A3B CPU prompts: BF16 tiles, AVX-VNNI, 512-token chunks (Core Ultra 9 285)
+## 2026-12-06: Qwen4-35B-A3B CPU prompts: BF16 tiles, AVX-VNNI, 512-token chunks (Core Ultra 9 285)
 
 CPU-only `bench --gpu-layers 0 --threads 24 --pp 512`, tok/s, each step on top of the last:
 
