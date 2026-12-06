@@ -297,6 +297,14 @@ pub fn dequantize_row(ty: GgmlType, src: &[u8], y: &mut [f32]) {
         y.copy_from_slice(&row[..y.len()]);
         return;
     }
+    // A loop the compiler vectorizes: through `dequantize_block` a value at a time, BF16 rows
+    // were 60% of Qwen4-35B-A3B's CPU prompts (its stream-mixing matrices) on an M4.
+    if ty == GgmlType::BF16 {
+        for (o, c) in y.iter_mut().zip(src.as_chunks::<2>().0) {
+            *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+        }
+        return;
+    }
     let (bs, bb) = (ty.block_size(), ty.block_bytes());
     for (b, out) in src.chunks_exact(bb).zip(y.chunks_exact_mut(bs)) {
         dequantize_block(ty, b, out);
