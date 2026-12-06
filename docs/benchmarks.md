@@ -3,6 +3,57 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4's sparse attention on the decode and tensor-core kernels (RTX 5090)
+
+At depth 4096 a decoded token spent 147 us a layer on attention (`attention_sparse` 98,
+`attention_merge` 11, `index_scores` 23, `index_topk` 15) against 15 at depth 0, which was the
+whole drop from 155 to 130 tok/s; over a 4096-token prompt `attention_sparse` was 47% of the GPU
+time (25 ms a layer and chunk, ~0.7 TFLOPS). It took a block per query head (16 sharing 2 KV
+heads, so every key read 8 times) and a thread per position reading its key one float at a time.
+
+1. One query: `attention_part` (dense decode's kernel: a KV head and 32 positions a block, the
+   query heads that share it scored together) with the kept blocks as its positions.
+2. Several: the tiled tensor-core products over every position, `attn_softmax` giving the
+   positions outside a token's kept blocks no weight. Qwen4's head size is 256, which those
+   kernels didn't take (its dense chunks ran the general `attention` too): `attn_scores_h256`
+   stages twice the tile, `attn_pv_h` takes 128 values a block. At 4096 positions half the
+   scores are computed for nothing; past ~16k a kernel over the kept blocks alone would win.
+
+Token by token (`--precise --per-token`) on ~3000 tokens of CLAUDE.md, past where attention turns
+sparse: max |logit - CPU| 1.04 before (summation order, amplified), 0.0019 after; top-5 the CPU's.
+Batched without `precise`: 2.21 before (top-1 220, the CPU's second), 0.93 after (top-1 the
+CPU's). `sparse_attention_matches_reference` checks both paths against a CPU reference.
+
+`bench --gpu-layers 999`, tok/s:
+
+| | before (e5b9c53) | step 1 | step 2 |
+|---|---:|---:|---:|
+| tg128 | 153.1-156.1 | 155.1 | 155.2-155.6 |
+| tg128 at depth 4096 | 128.6-132.9 | 141.7, 146.0 | 143.6, 145.9 |
+| pp512 | 3334 | | 3525-3554 |
+| pp4096 | 2008 | | 4216-4252 |
+
+Against llama.cpp 74e7f44 (`q4bench.py`: alternated, 30 s rests, nvidia-smi every 100 ms; the
+prompt rows rerun with 100 x pp512 and 20 x pp4096 a run and three rounds, since 20 x pp512 runs
+gave llama.cpp 4685 and 9220 tok/s in two rounds):
+
+| | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
+|---|---:|---|---:|---|---:|
+| pp512 r0 | 3539.8 ± 69.3 | 2902 MHz, 71%, 321 W, 49 C | 6573.8 ± 1885.6 | 2895 MHz, 69%, 344 W, 50 C | 0.538 |
+| pp512 r1 | 3549.1 ± 72.9 | 2906 MHz, 70%, 326 W, 50 C | 5755.2 ± 892.8 | 2902 MHz, 52%, 256 W, 48 C | 0.617 |
+| pp512 r2 | 3524.6 ± 74.3 | 2902 MHz, 57%, 324 W, 51 C | 5762.5 ± 841.4 | 2902 MHz, 66%, 256 W, 49 C | 0.612 |
+| pp4096 r0 | 4215.6 ± 21.4 | 2884 MHz, 93%, 391 W, 54 C | 5585.1 ± 441.2 | 2895 MHz, 63%, 329 W, 54 C | 0.755 |
+| pp4096 r1 | 4234.7 ± 14.4 | 2887 MHz, 93%, 394 W, 56 C | 5454.6 ± 346.7 | 2887 MHz, 56%, 197 W, 51 C | 0.776 |
+| pp4096 r2 | 4240.0 ± 13.9 | 2887 MHz, 90%, 394 W, 56 C | 5640.8 ± 280.4 | 2887 MHz, 58%, 321 W, 54 C | 0.752 |
+| tg128 r0 | 155.6 ± 0.4 | 2917 MHz, 91%, 312 W, 48 C | 190.6 ± 9.8 | 2917 MHz, 95%, 318 W, 47 C | 0.816 |
+| tg128 r1 | 155.2 ± 0.4 | 2917 MHz, 91%, 316 W, 47 C | 193.4 ± 4.6 | 2917 MHz, 96%, 320 W, 46 C | 0.802 |
+| d4096 r0 | 145.9 ± 2.4 | 2895 MHz, 92%, 349 W, 49 C | 184.3 ± 2.2 | 2917 MHz, 95%, 293 W, 48 C | 0.792 |
+| d4096 r1 | 143.6 ± 5.3 | 2895 MHz, 92%, 355 W, 49 C | 191.1 ± 3.2 | 2917 MHz, 97%, 280 W, 48 C | 0.751 |
+
+Peak VRAM: rli 19.90-20.52 GB, llama.cpp 20.08-20.62. llama.cpp's pp512 still spreads by
+±840-1890 within a run, so its ratio there is rough. A 4096-token prompt's GPU time is now
+BF16 matrices 21%, the MoE experts 14%, DeltaNet 13%; attention ~3%.
+
 ## 2026-12-06: Qwen4's decode as a CUDA graph (RTX 5090, Windows)
 
 A Qwen4 token is ~1500 launches (40 layers of stream mixing, DeltaNet or attention, MoE), and

@@ -280,7 +280,12 @@ Design points that span files:
   `attn_pv` reads the next 32 positions while it multiplies these: 1.3-1.7x on those kernels).
   Outside `precise`, scores and sums run on f16 tensor cores (`attn_scores_h`, `attn_pv_h`,
   the second compile; head sizes a multiple of 32; `attn_pv_h` takes 64 query rows a block
-  and stages V with a row per value): 2-3x on those kernels, Mistral-7B pp512 +7%.
+  and stages V with a row per value): 2-3x on those kernels, Mistral-7B pp512 +7%. Head size
+  256 (Qwen4) runs only there (`attn_scores_h256`, twice the staged tiles; `attn_pv_h` 128
+  values a block in grid z); the f32 tiles stop at 128. Qwen4's sparse attention over a chunk
+  is these products over every position with `attn_softmax` giving the positions outside a
+  token's kept blocks no weight (pp4096 2008 -> 4230 tok/s); one sparse query takes
+  `attention_part` with the kept blocks as its positions.
   Where the lean kernels run (capability 12+), head sizes 64 and 128 take one fused kernel
   instead (`attn_flash_*`, the lean compile; `RLI_CUDA_FLASH=0` keeps the three): a warp owns
   16 query rows, holds their queries in registers and steps through 32 positions at a time
