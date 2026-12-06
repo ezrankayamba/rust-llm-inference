@@ -23,16 +23,15 @@ every 100 ms, median of the samples at 50%+ utilisation, peak VRAM over idle):
 
 | | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
 |---|---:|---|---:|---|---:|
-| tg128 r0 | 156.1 ± 0.3 | 2925 MHz, 91%, 306 W, 40 C | 183.8 ± 2.5 | 2400 MHz, 2%, 57 W, 35 C | 0.849 |
-| tg128 r1 | 155.4 ± 0.2 | 2925 MHz, 75%, 194 W, 40 C | 180.7 ± 11.0 | 2400 MHz, 94%, 57 W, 36 C | 0.860 |
-| d4096 r0 | 131.0 ± 1.6 | 2445 MHz, 93%, 89 W, 45 C | 179.3 ± 0.5 | 2422 MHz, 79%, 61 W, 42 C | 0.731 |
-| d4096 r1 | 131.9 ± 1.7 | 2898 MHz, 93%, 394 W, 52 C | 178.1 ± 0.7 | 2400 MHz, 94%, 58 W, 45 C | 0.741 |
+| tg128 r0 | 154.4 ± 0.9 | 2917 MHz, 90%, 319 W, 49 C | 186.5 ± 5.1 | 2917 MHz, 90%, 306 W, 48 C | 0.828 |
+| tg128 r1 | 153.1 ± 2.4 | 2917 MHz, 90%, 311 W, 47 C | 192.5 ± 5.9 | 2917 MHz, 95%, 320 W, 47 C | 0.795 |
+| d4096 r0 | 128.6 ± 5.7 | 2910 MHz, 98%, 386 W, 50 C | 179.5 ± 1.3 | 2921 MHz, 88%, 279 W, 49 C | 0.716 |
+| d4096 r1 | 132.9 ± 0.5 | 2895 MHz, 97%, 401 W, 52 C | 188.9 ± 4.7 | 2917 MHz, 95%, 263 W, 50 C | 0.703 |
 
-Peak VRAM: rli 19.90 GB (20.49 at depth 4096), llama.cpp 19.82. llama.cpp ran 5-7% below its
-5d numbers (tg128 191.8-196.0, depth 4096 188.2-191.7), and its telemetry reads 57-61 W at up to
-94% utilisation where 5d read ~316 W, so this run's GPU state is suspect: Ollama was also running
-on the PC this time. Against the 5d llama.cpp numbers the ratios are 0.80 (tg128) and 0.69
-(depth 4096).
+Peak VRAM: rli 19.90 GB (20.49 at depth 4096), llama.cpp 20.08 (20.62). A first run of the same
+script had Ollama running on the PC: llama.cpp read 57-61 W at 2400 MHz and ran 178-184 tok/s,
+so it was rerun with Ollama closed (above). At depth 4096 rli draws 386-401 W against
+llama.cpp's 263-279: the gap there is GPU work (attention over the context), not launches.
 
 ## 2026-12-06: an int8 matvec for Q8_0 (RTX 5090, Qwen4-35B-A3B; dropped)
 
