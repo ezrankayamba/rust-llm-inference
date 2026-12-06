@@ -224,13 +224,14 @@ pub fn dot_rows_q8(ty: GgmlType, row: &[u8], acts: &[Q8Act], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if crate::simd::x86::has_avx2() {
         let (rb, pf) = (row.len(), crate::simd::x86::prefetch_rows());
+        let vnni = crate::simd::x86::has_avx_vnni();
         // SAFETY: AVX2, FMA and F16C checked at runtime; sizes are asserted inside.
         let done = unsafe {
             match acts.len() {
-                1 => avx2::dot_rows::<1>(ty, row, rb, acts, out, pf),
-                2 => avx2::dot_rows::<2>(ty, row, rb, acts, out, pf),
-                3 => avx2::dot_rows::<3>(ty, row, rb, acts, out, pf),
-                4 => avx2::dot_rows::<4>(ty, row, rb, acts, out, pf),
+                1 => avx2::dot_rows::<1>(ty, row, rb, acts, out, pf, vnni),
+                2 => avx2::dot_rows::<2>(ty, row, rb, acts, out, pf, vnni),
+                3 => avx2::dot_rows::<3>(ty, row, rb, acts, out, pf, vnni),
+                4 => avx2::dot_rows::<4>(ty, row, rb, acts, out, pf, vnni),
                 _ => true,
             }
         };
@@ -1333,7 +1334,8 @@ pub fn matvec_q8(ty: GgmlType, rows: &[u8], rb: usize, act: &Q8Act, out: &mut [f
     if crate::simd::x86::has_avx2() {
         let (acts, pf) = (std::slice::from_ref(act), crate::simd::x86::prefetch_rows());
         // SAFETY: AVX2, FMA and F16C checked at runtime; sizes are asserted inside.
-        if unsafe { avx2::dot_rows::<1>(ty, rows, rb, acts, out, pf) } {
+        let vnni = crate::simd::x86::has_avx_vnni();
+        if unsafe { avx2::dot_rows::<1>(ty, rows, rb, acts, out, pf, vnni) } {
             return;
         }
     }
@@ -1725,13 +1727,17 @@ mod avx2 {
         acts: &[Q8Act],
         out: &mut [f32],
         prefetch: bool,
+        vnni: bool,
     ) -> bool {
         macro_rules! of {
             ($($t:ident)*) => {
                 match ty {
                     // SAFETY: the caller's.
-                    $(GgmlType::$t => unsafe {
-                        rows_of::<N, { GgmlType::$t as u8 }>(rows, rb, acts, out, prefetch)
+                    $(GgmlType::$t if vnni => unsafe {
+                        rows_of::<N, { GgmlType::$t as u8 }, true>(rows, rb, acts, out, prefetch)
+                    },
+                    GgmlType::$t => unsafe {
+                        rows_of::<N, { GgmlType::$t as u8 }, false>(rows, rb, acts, out, prefetch)
                     },)*
                     _ => return false,
                 }
@@ -1764,8 +1770,10 @@ mod avx2 {
     /// so that everything that depends only on it and on the row length is worked out once, not
     /// per row: with it inside the row loop, a 2048-weight Q4_K row spent about a tenth of its
     /// time there on Zen 4.
+    /// `VNNI` (where the CPU has AVX-VNNI) gives the 32-weight formats `vpdpbusd`, with the
+    /// same results.
     #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn rows_of<const N: usize, const T: u8>(
+    unsafe fn rows_of<const N: usize, const T: u8, const VNNI: bool>(
         rows: &[u8],
         rb: usize,
         acts: &[Q8Act],
@@ -1837,7 +1845,16 @@ mod avx2 {
                                 let lane = _mm256_set1_epi32(k as i32);
                                 for t in 0..N {
                                     let x = xq[t].add((i + k) * QK);
-                                    let s = if $off != 0 {
+                                    let s = if VNNI {
+                                        let x = _mm256_loadu_si256(x.cast());
+                                        let zero = _mm256_setzero_si256();
+                                        if $off != 0 {
+                                            dpbusd(zero, w, x)
+                                        } else {
+                                            let aw = _mm256_abs_epi8(w);
+                                            dpbusd(zero, aw, _mm256_sign_epi8(x, w))
+                                        }
+                                    } else if $off != 0 {
                                         let x = _mm256_loadu_si256(x.cast());
                                         _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), ones)
                                     } else {
@@ -3135,6 +3152,46 @@ mod tests {
                     super::avx2::dot_block8(ty, &rows, rb, &block, &mut plain, false);
                 }
                 assert_eq!(vnni, plain, "{ty:?} with {n_rows} rows");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx_vnni_row_kernel_equals_avx2_row_kernel_exactly() {
+        if !crate::simd::x86::has_avx_vnni() {
+            eprintln!("skipped: no AVX-VNNI on this CPU");
+            return;
+        }
+        let mut rng = Rng::new(33);
+        let n = 512;
+        for ty in INT_TYPES {
+            let rb = ty.row_bytes(n);
+            let rows: Vec<u8> = (0..5).flat_map(|_| random_row(ty, n, &mut rng)).collect();
+            for nt in 1..=4 {
+                let acts: Vec<Q8Act> = (0..nt).map(|_| Q8Act::new(&rng.vec(n))).collect();
+                let (mut vnni, mut plain) = (vec![0.0; 5 * nt], vec![0.0; 5 * nt]);
+                // SAFETY: AVX-VNNI (and so AVX2) checked above; sizes match.
+                let done = unsafe {
+                    macro_rules! go {
+                        ($n:literal) => {
+                            super::avx2::dot_rows::<$n>(
+                                ty, &rows, rb, &acts, &mut vnni, false, true,
+                            ) && super::avx2::dot_rows::<$n>(
+                                ty, &rows, rb, &acts, &mut plain, false, false,
+                            )
+                        };
+                    }
+                    match nt {
+                        1 => go!(1),
+                        2 => go!(2),
+                        3 => go!(3),
+                        _ => go!(4),
+                    }
+                };
+                if done {
+                    assert_eq!(vnni, plain, "{ty:?} with {nt} tokens");
+                }
             }
         }
     }
