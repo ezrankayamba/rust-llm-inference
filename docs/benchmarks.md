@@ -3,6 +3,17 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: an int8 matvec for Q8_0 (RTX 5090, Qwen4-35B-A3B; dropped)
+
+`mvq_q8_0` (a warp per row, 8 weights a lane in 2-byte reads, 4 super-blocks of 8 blocks a
+step, through `MATVEC_Q`) for Qwen4's Q8_0 matrices in chunks under 8 tokens. Correct
+(`matmul_q_matches_f32_matmul` with Q8_0 cases, with and without `RLI_CUDA_NO_MMA`; decode
+`eval_quant` KL 0.0114, top-1 96.5%), but decode went from 89.3/90.1 to 85.2/85.3 tok/s (pp512
+unchanged). Timed alone, a launch was 18.1 us against the f32 matvec's 17.6: these matrices
+are small (512 to 12288 rows of 2048), so a launch costs about the same whatever runs in it,
+and the activations' quantizing added ~240 `quant_x` launches a token. Qwen4's decode is
+launches (~1500 a token, the GPU 68% busy), not any one kernel.
+
 ## 2026-12-06: Qwen4's prompt matrices on the f16 GEMM (RTX 5090, CUDA)
 
 Qwen4's forward pass cut every prompt into the CPU's 128-token chunks even with every layer on
