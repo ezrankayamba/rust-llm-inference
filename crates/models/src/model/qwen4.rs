@@ -357,6 +357,13 @@ pub(super) fn new_state(cfg: &crate::config::Config) -> State {
     }
 }
 
+/// Items per parallel task for items of `len` values: about 16K values a task, so a decoded
+/// token's few rows (its 4 streams, a layer's heads) stay on the calling thread, where waking
+/// the pool for them cost more than the work.
+fn per_task(len: usize) -> usize {
+    (1usize << 14).div_ceil(len)
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -492,6 +499,16 @@ impl Model {
     }
 
     /// The residual streams of `ids`: each stream starts as the token's embedding.
+    /// `y = W x` over `n` rows for each job: one token's in one parallel pass.
+    fn matmuls(&self, jobs: &mut [(&Weight, &[f32], &mut [f32])], n: usize) {
+        if n == 1 {
+            return self.matvecs(jobs);
+        }
+        for (w, x, y) in jobs {
+            self.matmul(w, x, y, n);
+        }
+    }
+
     fn q4_embed(&self, ids: &[u32], wide: usize) -> Vec<f32> {
         let d = self.cfg.n_embd;
         let embd = self.mat(&self.embd);
@@ -556,6 +573,7 @@ impl Model {
         xn.par_chunks_exact_mut(d)
             .zip(x.par_chunks_exact(d))
             .enumerate()
+            .with_min_len(per_task(d))
             .for_each(|(i, (o, r))| {
                 let s = i % hc;
                 ops::rmsnorm(o, r, &m.norm[s * d..(s + 1) * d], eps)
@@ -602,9 +620,8 @@ impl Model {
         let ch = 2 * kd + vd;
         let eps = self.cfg.rms_eps;
         let mut qkvz = vec![0.0; n * (ch + vd)];
-        self.matmul(&dl.qkvz, h, &mut qkvz, n);
         let mut ba = vec![0.0; n * 2 * n_v];
-        self.matmul(&dl.ba, h, &mut ba, n);
+        self.matmuls(&mut [(&dl.qkvz, h, &mut qkvz), (&dl.ba, h, &mut ba)], n);
 
         let mut qkv = Vec::with_capacity(n * ch);
         for r in qkvz.chunks_exact(ch + vd) {
@@ -612,14 +629,17 @@ impl Model {
         }
         let inp = with_tail(&mut st.tail, &qkv);
         causal_conv(&inp, &dl.conv, 1, ch, &mut qkv);
-        qkv.par_chunks_exact_mut(dk).enumerate().for_each(|(i, v)| {
-            v.iter_mut().for_each(|v| *v = ops::silu(*v));
-            // Queries and keys are scaled to unit length.
-            if i % (ch / dk) < 2 * n_k {
-                let norm = 1.0 / (simd::dot(v, v) + eps).sqrt();
-                v.iter_mut().for_each(|v| *v *= norm);
-            }
-        });
+        qkv.par_chunks_exact_mut(dk)
+            .enumerate()
+            .with_min_len(per_task(dk))
+            .for_each(|(i, v)| {
+                v.iter_mut().for_each(|v| *v = ops::silu(*v));
+                // Queries and keys are scaled to unit length.
+                if i % (ch / dk) < 2 * n_k {
+                    let norm = 1.0 / (simd::dot(v, v) + eps).sqrt();
+                    v.iter_mut().for_each(|v| *v *= norm);
+                }
+            });
         // Per token and value head: beta, and the state's decay.
         let (mut beta, mut decay) = (vec![0.0; n * n_v], vec![0.0; n * n_v]);
         for t in 0..n {
@@ -682,13 +702,16 @@ impl Model {
             }
         }
         // Normed per head, gated by z.
-        o.par_chunks_exact_mut(dk).enumerate().for_each(|(i, oh)| {
-            let (t, hh) = (i / n_v, i % n_v);
-            let z = &qkvz[t * (ch + vd) + ch + hh * dk..][..dk];
-            let src = oh.to_vec();
-            ops::rmsnorm(oh, &src, &dl.norm, eps);
-            oh.iter_mut().zip(z).for_each(|(o, &z)| *o *= sigmoid(z));
-        });
+        o.par_chunks_exact_mut(dk)
+            .enumerate()
+            .with_min_len(per_task(dk))
+            .for_each(|(i, oh)| {
+                let (t, hh) = (i / n_v, i % n_v);
+                let z = &qkvz[t * (ch + vd) + ch + hh * dk..][..dk];
+                let src = oh.to_vec();
+                ops::rmsnorm(oh, &src, &dl.norm, eps);
+                oh.iter_mut().zip(z).for_each(|(o, &z)| *o *= sigmoid(z));
+            });
         self.matmul(&dl.out, &o, out, n);
     }
 
@@ -719,10 +742,11 @@ impl Model {
             freq_factors: None,
         };
         let mut qg = vec![0.0; n * 2 * q_dim];
-        self.matmul(&a.wq, h, &mut qg, n);
         let (mut k, mut v) = (vec![0.0; n * kv_dim], vec![0.0; n * kv_dim]);
-        self.matmul(&a.wk, h, &mut k, n);
-        self.matmul(&a.wv, h, &mut v, n);
+        self.matmuls(
+            &mut [(&a.wq, h, &mut qg), (&a.wk, h, &mut k), (&a.wv, h, &mut v)],
+            n,
+        );
         let mut qs = vec![0.0; n * q_dim];
         qs.par_chunks_exact_mut(q_dim)
             .enumerate()
@@ -934,14 +958,17 @@ impl Model {
         let wide = q.hc * d;
         let eps = self.cfg.rms_eps;
         let mut key = vec![0.0; n * wide];
-        self.matmul(&ple.key, emb, &mut key, n);
         let mut value = vec![0.0; n * d];
-        self.matmul(&ple.value, emb, &mut value, n);
+        self.matmuls(
+            &mut [(&ple.key, emb, &mut key), (&ple.value, emb, &mut value)],
+            n,
+        );
         let rd = 1.0 / (d as f32).sqrt();
         let mut gated = vec![0.0; n * wide];
         gated
             .par_chunks_exact_mut(d)
             .enumerate()
+            .with_min_len(per_task(d))
             .for_each(|(i, g)| {
                 let (t, s) = (i / q.hc, i % q.hc);
                 let w = s * d..(s + 1) * d;
@@ -966,6 +993,7 @@ impl Model {
             .par_chunks_exact_mut(d)
             .zip(gated.par_chunks_exact(d))
             .enumerate()
+            .with_min_len(per_task(d))
             .for_each(|(i, (o, g))| {
                 let s = i % q.hc;
                 ops::rmsnorm(o, g, &ple.norm_conv[s * d..(s + 1) * d], eps)
@@ -975,19 +1003,23 @@ impl Model {
         x.par_iter_mut()
             .zip(&gated)
             .zip(&normed)
+            .with_min_len(per_task(1))
             .for_each(|((x, &g), &c)| *x += g + ops::silu(c));
     }
 }
 
 /// `x[t][s] += 2 sigmoid(inj[t][s]) · out[t]` for each row `t` and stream `s` of `d` values.
 fn hc_combine(x: &mut [f32], out: &[f32], inj: &[f32], hc: usize, d: usize) {
-    x.par_chunks_exact_mut(d).enumerate().for_each(|(i, xs)| {
-        let w = 2.0 * sigmoid(inj[i]);
-        let t = i / hc;
-        xs.iter_mut()
-            .zip(&out[t * d..][..d])
-            .for_each(|(x, &o)| *x += w * o);
-    });
+    x.par_chunks_exact_mut(d)
+        .enumerate()
+        .with_min_len(per_task(d))
+        .for_each(|(i, xs)| {
+            let w = 2.0 * sigmoid(inj[i]);
+            let t = i / hc;
+            xs.iter_mut()
+                .zip(&out[t * d..][..d])
+                .for_each(|(x, &o)| *x += w * o);
+        });
 }
 
 /// The table rows of the n-gram embedding at `hist[i]`, position `pos`: each n-gram of 2 to
