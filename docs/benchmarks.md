@@ -3,6 +3,32 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B CPU prompts: BF16 tiles, AVX-VNNI, 512-token chunks (Core Ultra 9 285)
+
+CPU-only `bench --gpu-layers 0 --threads 24 --pp 512`, tok/s, each step on top of the last:
+
+| step | PC (Core Ultra 9 285, 24 threads) | M4 (10 threads) |
+|---|---|---|
+| before (BF16 rows converted once per matmul) | 89.0 | 101.0 |
+| BF16 matmuls as 4 rows against 3 tokens (`simd::dot_4x3`) | 91.6, 92.5 | 114.2 |
+| AVX-VNNI for OFFSET weights (`RLI_AVX_VNNI=0` / on, same session) | 93.3 / 101.6, 91.6 / 101.8 | - |
+| AVX-VNNI for SIGNED (Q8_0) weights too | 93.5 / 111.8, 90.7 / 108.0 | - |
+| 512-token chunks without an accelerator | 127.7, 118.0 | 119.1-125.3 |
+
+Same session as the last row, alternating with 30 s rests, against `llama-bench -dev none -ngl 0
+-t 24` (74e7f44): llama.cpp pp512 133.25 ± 8.16, 134.11 ± 1.18 (ratio 0.96, 0.88); tg64 rli 12.9,
+12.5, llama.cpp 16.57, 16.40 (0.78, 0.76; decode was not part of this).
+
+The 256 experts with 8 per token got 4 tokens each from a 128-token chunk, under the x86 block
+kernel's 8 (`BLOCK_MIN_TOKENS`), so nearly every expert matmul took the per-row kernel. Chunk
+sweep, pp1024 with the threshold at 4 (an experiment): 256 tokens 121.0, 512 123.2, 1024 134.2,
+llama.cpp 134.20. The threshold at 2 or 4 gave 3-6% more (pp512, chunks of 128: 8 103.3, 4 109.3,
+2 106.6; of 512: 8 128.2, 2 132.7) but applies to every model's x86 matmuls, so it stays at 8
+until measured on dense models. 512-token chunks cost 150 MB more peak footprint on the M4 (358
+-> 507 MB). With 29 layers on Metal they made pp512 swing between 63 and 109 tok/s, so partial
+offload keeps 128; there, against llama.cpp `-ngl 29`: pp512 85.1 / 116.36 (round 1, both low),
+150.3 / 137.69 (1.09); tg128 21.5 / 18.08, 21.7 / 19.16.
+
 ## 2026-12-06: Qwen4-35B-A3B on the CPU of the RTX 5090 PC (Core Ultra 9 285, 24 threads)
 
 `bench --gpu-layers 0 --threads 24 --pp 512 --tg 64 --reps 2` against `llama-bench -dev none

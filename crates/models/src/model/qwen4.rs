@@ -23,11 +23,12 @@ use std::ops::Range;
 
 /// Forward passes of one token between checkpoints of the recurrent state.
 const CHECKPOINT_EVERY: usize = 512;
-/// Prompt tokens per pass of the CPU layers (and per [`Model::prompt_slice`] without an
-/// accelerator for every layer). Each of the 256 experts then gets 16 tokens on average where
-/// 128-token chunks gave it 4, under the x86 block kernel's 8 (`qdot::BLOCK_MIN_TOKENS`):
-/// CPU-only pp512 on a Core Ultra 9 285 103 -> 128 tok/s, on an M4 114 -> 125, for 150 MB
-/// more scratch.
+/// Prompt tokens per pass (and per [`Model::prompt_slice`]) without an accelerator. Each of the
+/// 256 experts then gets 16 tokens on average where 128-token chunks gave it 4, under the x86
+/// block kernel's 8 (`qdot::BLOCK_MIN_TOKENS`): CPU-only pp512 on a Core Ultra 9 285 103 -> 128
+/// tok/s, on an M4 114 -> 125, for 150 MB more scratch. With some layers on Metal (the model
+/// larger than the M4's memory) chunks stay at 128: at 512, pp512 swung between 63 and 109
+/// tok/s where it had run 139-141.
 pub(super) const CPU_CHUNK: usize = 512;
 /// Checkpoints a session keeps, the latest ones (each a copy of every DeltaNet layer's state:
 /// 63 MB for Qwen4-35B-A3B).
@@ -443,7 +444,8 @@ impl Model {
         // its matrices take the f16 GEMM).
         let size = match &self.accel {
             Some(a) if a.layers() == self.cfg.n_layer => a.prompt_slice(),
-            _ => CPU_CHUNK,
+            Some(_) => super::CPU_CHUNK,
+            None => CPU_CHUNK,
         };
         for (c, chunk) in ids.chunks(size).enumerate() {
             let at = c * size;
