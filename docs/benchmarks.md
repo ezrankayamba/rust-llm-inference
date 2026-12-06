@@ -3,6 +3,24 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4's decode as a CUDA graph (RTX 5090, Windows)
+
+A Qwen4 token is ~1500 launches (40 layers of stream mixing, DeltaNet or attention, MoE), and
+under WDDM each costs 8-10 us to queue: the GPU was 68% busy in decode. A one-token pass is
+now captured as a graph and replayed (`Gpu::run_graph`; a slot each for passes with and
+without logits), the attention layers' positions updated in it each token (about 9 nodes a
+layer). The indexer pools its last complete block again on tokens that complete none, so a
+token's launches stay alike. `bench --pp 0 --tg 128 --gpu-layers 999`, tok/s:
+
+| | before (b82c419) | after |
+|---|---:|---:|
+| tg128 | 89.3, 90.1 | 156.0, 156.2 |
+| tg128 at depth 4096 | 79.5, 80.5 (5d) | 130.2 ± 7.3 |
+
+llama.cpp 74e7f44 in the 5d runs: tg128 191.8-196.0, at depth 4096 188.2-191.7. Token by token,
+`dump_logits --precise` on ~450 tokens is bit-identical to the pass without the graph. (The run
+against llama.cpp with GPU telemetry was cut off when the PC dropped off the network.)
+
 ## 2026-12-06: an int8 matvec for Q8_0 (RTX 5090, Qwen4-35B-A3B; dropped)
 
 `mvq_q8_0` (a warp per row, 8 weights a lane in 2-byte reads, 4 super-blocks of 8 blocks a

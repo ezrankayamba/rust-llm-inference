@@ -17,7 +17,7 @@ use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
 use crate::model::{Ffn, Model, Weight, expert_strides};
 use rli_core::cuda::{
-    At, AttnParams, Batch, Blocks, DeltaShape, Gpu, GpuBuf, GpuIds, Heads, MOE_MAX_EXPERTS,
+    At, AttnParams, Batch, Blocks, DeltaShape, Gpu, GpuBuf, GpuIds, Graph, Heads, MOE_MAX_EXPERTS,
     RopeArgs,
 };
 use std::any::Any;
@@ -70,6 +70,8 @@ pub(super) struct Q4Gpu {
     index: IndexShape,
     /// Allocated for the longest pass seen.
     scratch: Mutex<Option<(Scratch, Bufs)>>,
+    /// A one-token pass's launches as a CUDA graph, without logits and with them.
+    graphs: Mutex<[Option<Graph>; 2]>,
 }
 
 impl Q4Gpu {
@@ -365,6 +367,7 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
             ratio: q.ratio.clone(),
         },
         scratch: Mutex::new(None),
+        graphs: Mutex::new([None, None]),
     })
 }
 
@@ -428,9 +431,18 @@ pub(super) fn forward(
     if let Some(e) = ple {
         cu.gpu.write(&mut bf.emb, e);
     }
-    let mut b = cu.gpu.batch();
-    run(&mut b, q4, model, st, s, bf, n, pos, rows);
-    b.finish();
+    let (s, bf) = (&*s, &*bf);
+    let queue = |b: &mut Batch<'_>| run(b, q4, model, st, s, bf, n, pos, rows);
+    // A token's ~1500 launches are replayed as a graph (positions and buffers that changed are
+    // updated in it); a prompt's are few against its work.
+    if n == 1 && rows <= 1 && !rli_core::cuda::profiling() {
+        let mut graphs = q4.graphs.lock().unwrap_or_else(|p| p.into_inner());
+        cu.gpu.run_graph(&mut graphs[rows], queue);
+    } else {
+        let mut b = cu.gpu.batch();
+        queue(&mut b);
+        b.finish();
+    }
     st.done = pos + n;
     match logits {
         Some(out) => {
@@ -597,7 +609,10 @@ fn run(
                 b.norm_rope(qs, k, q_norm, k_norm, eps, &rope);
                 if let Some(((_, (iq_norm, ik_norm)), (raw, blocks))) = indexer {
                     // The blocks this pass completes; they are kept while every one is attended to.
-                    let first = pos / ratio;
+                    // A pass that completes none pools the last complete block again (from the
+                    // same keys, so to the same values), which keeps a token's launches alike
+                    // for its graph.
+                    let first = (pos / ratio).min(blk.stride().saturating_sub(1));
                     if blk.stride() > first {
                         let count = blk.stride() - first;
                         let rope = (c.rope_dim, c.rope_theta);
