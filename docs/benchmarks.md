@@ -17,6 +17,11 @@ Mac), alternating with llama.cpp (`-ngl 29`) and 45 s rests, `bench --pp 512 --t
 | pp512 | 23.2, 41.8 | 128.0, 124.9 | 132.45, 132.88 | 0.97, 0.94 |
 | tg128 | 11.5, 16.2 | 20.8, 21.5 | 18.06, 19.25 | 1.15, 1.12 |
 
+CPU only (`--gpu-layers 0 --threads 10`; llama.cpp built with `-DGGML_METAL=OFF -DGGML_BLAS=OFF
+-DGGML_ACCELERATE=OFF`, `-t 10`), alternating with 30 s rests, pp256 and tg32 (`--reps 2`):
+rli pp256 73.7, 78.5 and tg32 16.4, 18.0; llama.cpp pp256 25.75 ± 4.45, 32.28 ± 10.62 and tg32
+7.74 ± 3.25, 5.14 ± 0.49. The model is larger than this Mac's memory, so both page from disk.
+
 llama.cpp runs the CPU layers' prompt matmuls on the GPU too (op offload; `-nopo 1` gave it
 pp512 66.2). 40 layers on Metal run out of GPU memory in a prompt here; 33 layers decode at the
 same speed (20.6) and run prompts slower (95.0).
