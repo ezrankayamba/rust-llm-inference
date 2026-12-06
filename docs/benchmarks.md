@@ -3,6 +3,24 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4-35B-A3B with BF16 rows converted once per CPU matmul (M4)
+
+The f32 matmul's fallback called `dot_row` per token, converting each BF16 row again for every
+token of a chunk (`dot_row` and `dequantize_row` were 18% of a 29-layer Metal prompt's CPU
+samples). Rows are now converted once per chunk and summed in `dot_row`'s 64-value chunks
+(same values). CPU-only pp256 75.2 -> 101.8 tok/s.
+
+Metal, 29 layers, alternating with llama.cpp (`-ngl 29`), 45 s rests, `--reps 3`:
+
+| round | rli pp512 | llama.cpp pp512 | ratio | rli tg128 | llama.cpp tg128 | ratio |
+|---|---|---|---|---|---|---|
+| 1 (right after the test suite) | 88.7 | 127.85 | 0.69 | 21.5 | 17.68 | 1.22 |
+| 2 | 139.2 | 126.33 | 1.10 | 21.8 | 18.84 | 1.16 |
+| 3 | 141.2 | 124.90 | 1.13 | 21.6 | 18.40 | 1.17 |
+
+Round 1 is low the way a run with part of the 30.6 GB model paged out is (the tests ran just
+before it, on a 24 GB Mac); rounds 2 and 3 agree.
+
 ## 2026-12-06: Qwen4-35B-A3B with BF16 rows dequantized in one loop (M4, Metal, 29 layers)
 
 `dequantize_row` decoded BF16 a value at a time through `dequantize_block`'s match; Qwen4's
