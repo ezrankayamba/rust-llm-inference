@@ -418,6 +418,17 @@ pub(crate) mod x86 {
         })
     }
 
+    /// AVX-VNNI: VNNI's `vpdpbusd` on 256-bit vectors, on top of [`has_avx2`] (Alder Lake and
+    /// later Core CPUs, which have no AVX-512). `RLI_AVX_VNNI=0` turns it off.
+    pub fn has_avx_vnni() -> bool {
+        static HAS: OnceLock<bool> = OnceLock::new();
+        *HAS.get_or_init(|| {
+            has_avx2()
+                && is_x86_feature_detected!("avxvnni")
+                && std::env::var_os("RLI_AVX_VNNI").is_none_or(|v| v != "0")
+        })
+    }
+
     /// AVX-512 with VNNI's `vpdpbusd`, on top of [`has_avx2`] (Ice Lake and Zen 4 onwards).
     pub fn has_avx512_vnni() -> bool {
         static HAS: OnceLock<bool> = OnceLock::new();

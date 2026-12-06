@@ -2230,7 +2230,7 @@ mod avx2 {
     /// whatever else is in the panel or the group.
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run<const K: u8, const NT: usize>(
+    unsafe fn run<const K: u8, const NT: usize, const VNNI: bool>(
         p: &Panel,
         j0: usize,
         n: usize,
@@ -2268,6 +2268,10 @@ mod avx2 {
                         } else {
                             _mm256_sign_epi8(xb, w)
                         };
+                        if VNNI && K != HALVES {
+                            isum[i] = dpbusd(isum[i], aw, xs);
+                            continue;
+                        }
                         let pairs = _mm256_maddubs_epi16(aw, xs);
                         isum[i] = _mm256_add_epi32(isum[i], _mm256_madd_epi16(pairs, mult));
                     }
@@ -2288,6 +2292,29 @@ mod avx2 {
         ex[t0..t0 + NT].copy_from_slice(&e);
     }
 
+    /// AVX-VNNI's `vpdpbusd`: four unsigned bytes of `u` times four signed bytes of `s`, added
+    /// to each i32 of `acc`, in one step where AVX2 takes `maddubs`, `madd` and an add. Exact
+    /// where `maddubs`' 16-bit pair sums can't saturate: [`OFFSET`] weights (at most 31 times
+    /// 127, twice) and [`SIGNED`] ones as absolute values (128 times 127, twice); [`HALVES`]
+    /// has a multiplier per pair. Inline asm, so a kernel needs no `avxvnni` target feature; callers
+    /// check [`crate::simd::x86::has_avx_vnni`].
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn dpbusd(acc: __m256i, u: __m256i, s: __m256i) -> __m256i {
+        let mut acc = acc;
+        // SAFETY: register-only arithmetic, on CPUs the callers checked.
+        unsafe {
+            std::arch::asm!(
+                "{{vex}} vpdpbusd {a}, {u}, {s}",
+                a = inout(ymm_reg) acc,
+                u = in(ymm_reg) u,
+                s = in(ymm_reg) s,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        acc
+    }
+
     /// Chunks per panel: 8 KB of weights, with a token's matching activations (1 KB), stays
     /// in L1 while every token passes over it.
     const PANEL_CHUNKS: usize = 32;
@@ -2306,13 +2333,14 @@ mod avx2 {
             if crate::simd::x86::has_avx512_vnni() {
                 dot_block16(ty, rows, rb, acts, out, crate::simd::x86::has_amx())
             } else {
-                dot_block8(ty, rows, rb, acts, out)
+                dot_block8(ty, rows, rb, acts, out, crate::simd::x86::has_avx_vnni())
             }
         }
     }
 
     /// The AVX2 block kernel: rows in eights (the last row repeated to fill the final one) and
-    /// tokens in fours.
+    /// tokens in fours. `vnni` (only where the CPU has AVX-VNNI) gives [`OFFSET`] and [`SIGNED`]
+    /// weights `vpdpbusd`, with the same results.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) unsafe fn dot_block8(
         ty: GgmlType,
@@ -2320,6 +2348,7 @@ mod avx2 {
         rb: usize,
         acts: &BlockActs,
         out: &mut [f32],
+        vnni: bool,
     ) {
         let k = kind(ty).expect("checked by BlockActs::new");
         let (n_rows, nt, nc) = (rows.len() / rb, acts.n_tokens, acts.n_chunks);
@@ -2350,13 +2379,21 @@ mod avx2 {
                     macro_rules! go {
                         ($nt:literal) => {
                             match k {
-                                SIGNED => {
-                                    run::<SIGNED, $nt>(&panel, j0, n, acts, t, &mut acc, &mut ex)
-                                }
-                                OFFSET => {
-                                    run::<OFFSET, $nt>(&panel, j0, n, acts, t, &mut acc, &mut ex)
-                                }
-                                _ => run::<HALVES, $nt>(&panel, j0, n, acts, t, &mut acc, &mut ex),
+                                SIGNED if vnni => run::<SIGNED, $nt, true>(
+                                    &panel, j0, n, acts, t, &mut acc, &mut ex,
+                                ),
+                                SIGNED => run::<SIGNED, $nt, false>(
+                                    &panel, j0, n, acts, t, &mut acc, &mut ex,
+                                ),
+                                OFFSET if vnni => run::<OFFSET, $nt, true>(
+                                    &panel, j0, n, acts, t, &mut acc, &mut ex,
+                                ),
+                                OFFSET => run::<OFFSET, $nt, false>(
+                                    &panel, j0, n, acts, t, &mut acc, &mut ex,
+                                ),
+                                _ => run::<HALVES, $nt, false>(
+                                    &panel, j0, n, acts, t, &mut acc, &mut ex,
+                                ),
                             }
                         };
                     }
@@ -3065,9 +3102,39 @@ mod tests {
                 // SAFETY: AVX-512 VNNI checked above, AVX2 by `BlockActs::new`.
                 unsafe {
                     super::avx2::dot_block16(ty, &rows, rb, &block, &mut wide, false);
-                    super::avx2::dot_block8(ty, &rows, rb, &block, &mut narrow);
+                    super::avx2::dot_block8(ty, &rows, rb, &block, &mut narrow, false);
                 }
                 assert_eq!(wide, narrow, "{ty:?} with {n_rows} rows");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx_vnni_block_kernel_equals_avx2_block_kernel_exactly() {
+        if !crate::simd::x86::has_avx_vnni() {
+            eprintln!("skipped: no AVX-VNNI on this CPU");
+            return;
+        }
+        let mut rng = Rng::new(32);
+        let (n, n_tok) = (512, 11);
+        for ty in INT_TYPES {
+            let acts: Vec<Q8Act> = (0..n_tok).map(|_| Q8Act::new(&rng.vec(n))).collect();
+            let Some(block) = BlockActs::new(ty, &acts) else {
+                continue;
+            };
+            let rb = ty.row_bytes(n);
+            for n_rows in [1, 8, 13, 17] {
+                let rows: Vec<u8> = (0..n_rows)
+                    .flat_map(|_| random_row(ty, n, &mut rng))
+                    .collect();
+                let (mut vnni, mut plain) = (vec![0.0; n_rows * n_tok], vec![0.0; n_rows * n_tok]);
+                // SAFETY: AVX-VNNI checked above, AVX2 by `BlockActs::new`.
+                unsafe {
+                    super::avx2::dot_block8(ty, &rows, rb, &block, &mut vnni, true);
+                    super::avx2::dot_block8(ty, &rows, rb, &block, &mut plain, false);
+                }
+                assert_eq!(vnni, plain, "{ty:?} with {n_rows} rows");
             }
         }
     }
