@@ -3,13 +3,14 @@
 //! reference) and with the default int8 ones, and compares the next-token distributions.
 //!
 //! usage: eval_quant <model.gguf> <text file> [--tokens 512] [--threads N] [--gpu-layers N]
-//! [--batch] [--fp4-acts]
+//! [--batch] [--fp4-acts] [--ref-cpu]
 //!
 //! Prints perplexity of the text under each, the mean and largest KL divergence of the int8
 //! distribution from the reference, and how often their top tokens agree. On the CPU unless
 //! `--gpu-layers` offloads layers (metal/cuda builds) of both. `--batch` runs the int8 side
 //! as one prompt with the logits of every row, so a GPU's prompt kernels are measured
-//! instead of its decode ones.
+//! instead of its decode ones. `--ref-cpu` keeps the reference on the CPU, for a model whose
+//! two copies don't both fit on the GPU.
 
 use rli_models::Engine;
 
@@ -40,8 +41,11 @@ fn main() {
     fast.model.fp4_acts = a.iter().any(|x| x == "--fp4-acts");
     if let Some(n) = opt("--gpu-layers") {
         let n = n.parse().expect("--gpu-layers");
+        let ref_cpu = a.iter().any(|x| x == "--ref-cpu");
         for e in [&mut reference, &mut fast] {
-            rli_models::backend::attach(&mut e.model, n).expect("attach backend");
+            if !(ref_cpu && e.model.precise) {
+                rli_models::backend::attach(&mut e.model, n).expect("attach backend");
+            }
         }
     }
     let mut tokens = fast.tokenizer.encode(&text, fast.tokenizer.add_bos, false);
