@@ -56,6 +56,69 @@ pub fn dot_4x3(w: [&[f32]; 4], x: [&[f32]; 3]) -> [[f32; 3]; 4] {
     }
 }
 
+/// Dot product of BF16 weights (`2 * x.len()` little-endian bytes) with `x`, each weight widened
+/// in a register: through `dequantize_row` 64 at a time it was 8% of Qwen4-35B-A3B's CPU decode.
+#[inline]
+pub fn dot_bf16(w: &[u8], x: &[f32]) -> f32 {
+    assert_eq!(w.len(), 2 * x.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; lengths checked above.
+        unsafe { dot_bf16_neon(w, x) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86::has_avx2() {
+            // SAFETY: CPU support verified at runtime; lengths checked above.
+            unsafe { x86::dot_bf16_avx2(w, x) }
+        } else {
+            dot_bf16_scalar(w, x)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        dot_bf16_scalar(w, x)
+    }
+}
+
+fn bf16(c: [u8; 2]) -> f32 {
+    f32::from_bits((u16::from_le_bytes(c) as u32) << 16)
+}
+
+pub fn dot_bf16_scalar(w: &[u8], x: &[f32]) -> f32 {
+    w.as_chunks::<2>()
+        .0
+        .iter()
+        .zip(x)
+        .map(|(&c, x)| bf16(c) * x)
+        .sum()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_bf16_neon(w: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = x.len();
+    let (pw, px) = (w.as_ptr() as *const u16, x.as_ptr());
+    let mut acc = [vdupq_n_f32(0.0); 4];
+    let mut i = 0;
+    // SAFETY: every load stays within `n` elements, which `w` (as halves) and `x` share.
+    unsafe {
+        while i + 16 <= n {
+            for h in 0..2 {
+                let v = vld1q_u16(pw.add(i + 8 * h));
+                let lo = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(v)));
+                let hi = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(v));
+                acc[2 * h] = vfmaq_f32(acc[2 * h], lo, vld1q_f32(px.add(i + 8 * h)));
+                acc[2 * h + 1] = vfmaq_f32(acc[2 * h + 1], hi, vld1q_f32(px.add(i + 8 * h + 4)));
+            }
+            i += 16;
+        }
+        let s = vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3]));
+        vaddvq_f32(s) + dot_bf16_scalar(&w[2 * i..], &x[i..])
+    }
+}
+
 pub fn dot_4x3_scalar(w: [&[f32]; 4], x: [&[f32]; 3]) -> [[f32; 3]; 4] {
     w.map(|w| x.map(|x| dot_scalar(w, x)))
 }
@@ -500,6 +563,34 @@ pub(crate) mod x86 {
         _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)))
     }
 
+    /// [`super::dot_bf16`]: each 8 weights widened to f32 by a zero extension and a shift.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_bf16_avx2(w: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let (pw, px) = (w.as_ptr(), x.as_ptr());
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let widen = |p: *const u8| {
+            // SAFETY: the caller's loop bound keeps 16 bytes readable at `p`.
+            let v = unsafe { _mm_loadu_si128(p.cast()) };
+            _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(v)))
+        };
+        let mut i = 0;
+        // SAFETY: every load stays within `n` elements, which `w` (as halves) and `x` share.
+        unsafe {
+            while i + 16 <= n {
+                acc0 = _mm256_fmadd_ps(widen(pw.add(2 * i)), _mm256_loadu_ps(px.add(i)), acc0);
+                acc1 = _mm256_fmadd_ps(
+                    widen(pw.add(2 * i + 16)),
+                    _mm256_loadu_ps(px.add(i + 8)),
+                    acc1,
+                );
+                i += 16;
+            }
+        }
+        hsum(_mm256_add_ps(acc0, acc1)) + super::dot_bf16_scalar(&w[2 * i..], &x[i..])
+    }
+
     /// [`super::dot_4x3`]: 12 sums in registers, 3 vectors and a row's 8 values at a time
     /// (16 registers in all).
     #[target_feature(enable = "avx2,fma")]
@@ -681,6 +772,24 @@ pub(crate) mod x86 {
 mod tests {
     use super::*;
     use crate::testutil::Rng;
+
+    #[test]
+    fn dot_bf16_matches_scalar_for_all_tail_lengths() {
+        let mut rng = Rng::new(10);
+        for n in (0..40).chain([256, 1000]) {
+            let w: Vec<u8> = rng
+                .vec(n)
+                .iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect();
+            let x = rng.vec(n);
+            let (got, want) = (dot_bf16(&w, &x), dot_bf16_scalar(&w, &x));
+            assert!(
+                (got - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                "n={n}: {got} vs {want}"
+            );
+        }
+    }
 
     #[test]
     fn dot_4x3_matches_scalar_for_all_tail_lengths() {

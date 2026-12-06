@@ -328,6 +328,9 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
     if ty == GgmlType::F16 {
         return simd::dot_f16(&row[..2 * x.len()], x);
     }
+    if ty == GgmlType::BF16 {
+        return simd::dot_bf16(&row[..2 * x.len()], x);
+    }
     // Half-precision rows are converted in chunks so the dot itself stays vectorized.
     let (bs, bb) = match ty {
         GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => (64, 64 * ty.block_bytes()),
