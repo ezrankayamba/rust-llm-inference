@@ -267,6 +267,8 @@ const SPARSE_CHUNK: usize = 256;
 /// State columns a warp of [`Batch::delta_net`] holds (`DN_COLS` in cuda.cu).
 const DN_COLS: usize = 4;
 const SPARSE_THREADS: u32 = 128;
+/// Most key blocks `attn_softmax` masks by (`SM_BITS` words of bits in cuda.cu).
+const ATTN_MASK_BLOCKS: usize = 2048 * 32;
 /// Threads of `index_topk`: a multiple of 32 (its scans).
 const TOPK_THREADS: u32 = 256;
 
@@ -390,8 +392,8 @@ pub struct Gpu {
     /// For Q4_K over few tokens: blocks of 128 rows by 32 tokens.
     gemm_direct: Vec<(GgmlType, CudaFunction)>,
     gemm_direct_id: Vec<(GgmlType, CudaFunction)>,
-    /// `attn_scores_h` and `attn_pv_h`.
-    attn_half: Option<(CudaFunction, CudaFunction)>,
+    /// `attn_scores_h`, `attn_pv_h` and `attn_scores_h256`.
+    attn_half: Option<(CudaFunction, CudaFunction, CudaFunction)>,
     /// Flash attention (`attn_flash_*`, the lean compile) by head size; empty where unused.
     attn_flash: Vec<(u32, CudaFunction)>,
     /// NVFP4 on FP4 tensor cores (the compute_120a compile): `quant_fp4` and `mmf_nvfp4`.
@@ -571,7 +573,7 @@ impl Gpu {
                 gemm_direct_id.push((t, module.load_function(&n).map_err(err(&n))?));
             }
             let f = |n| module.load_function(n).map_err(err(n));
-            attn_half = Some((f("attn_scores_h")?, f("attn_pv_h")?));
+            attn_half = Some((f("attn_scores_h")?, f("attn_pv_h")?, f("attn_scores_h256")?));
             for tt in MMA_FEW {
                 for (t, n) in MMQ_KERNELS {
                     let n = format!("{}_t{tt}", n.replace("mmq", "mma"));
@@ -1167,6 +1169,8 @@ impl Gpu {
             "attn_scores_h".to_string()
         } else if self.attn_half.as_ref().is_some_and(|h| eq(&h.1)) {
             "attn_pv_h".to_string()
+        } else if self.attn_half.as_ref().is_some_and(|h| eq(&h.2)) {
+            "attn_scores_h256".to_string()
         } else if let Some((t, _)) = self.gemm_direct_id.iter().find(|(_, g)| eq(g)) {
             format!("gemm direct by expert {t:?}")
         } else if let Some((t, _)) = self.gemm_direct.iter().find(|(_, g)| eq(g)) {
@@ -3049,7 +3053,8 @@ impl<'a> Batch<'a> {
     /// (`sel`), then those of its own incomplete block, from an f32 cache. One query is split
     /// over parts of [`ATTN_PART`] positions merged through `part` (at least
     /// [`Batch::attention_scratch`] f32s for `b.pos + 1` positions), as dense decode is; several
-    /// take a block per query head.
+    /// run as [`Batch::attention`]'s tiled products with a mask, `part` its scores scratch, or
+    /// else a block per query head.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_sparse(
         &mut self,
@@ -3075,6 +3080,20 @@ impl<'a> Batch<'a> {
             assert!(q.1 == 0 && out.1 == 0 && p.pos_dev.is_none());
             assert!(p.n_pos as usize == b.pos + 1 && b.keep <= sel.0.len());
             self.attention_decode(q.0, k, v, out.0, part, p, None, Some((sel, b)));
+            return;
+        }
+        // Several: every position's score as tiled products on tensor cores, the positions
+        // outside a token's kept blocks given no weight (`attention_sparse` scored them in turn,
+        // a thread a position: 25 ms a layer for 512 tokens at 4096 on an RTX 5090). Their scores
+        // are computed for nothing, half of them at 4096 positions with 2048 kept.
+        if p.n_tok as usize == b.n
+            && self.attention_tiled(p)
+            && b.stride() <= ATTN_MASK_BLOCKS
+            && q.1 == 0
+            && out.1 == 0
+        {
+            assert!(p.n_pos as usize == b.pos + 1 && b.n * b.keep <= sel.0.len());
+            self.attention_masked(q.0, k, v, out.0, part, p, None, None, Some((sel, b)));
             return;
         }
         assert!(
@@ -3400,6 +3419,35 @@ impl<'a> Batch<'a> {
         quant: Option<&GpuQ>,
         half_out: Option<&GpuHalf>,
     ) {
+        self.attention_masked(q, k, v, out, scores, p, quant, half_out, None);
+    }
+
+    /// Whether [`Batch::attention`] runs `p` as tiled products.
+    fn attention_tiled(&self, p: &AttnParams<'_>) -> bool {
+        let g_n = p.n_head / p.n_kv;
+        // Head sizes over 128 only on f16 tensor cores (the f32 kernels stage 128 values).
+        let half = self.gpu.attn_half.is_some() && p.half && p.head_dim.is_multiple_of(32);
+        p.n_tok >= ATTN_TILED_MIN
+            && 32 % g_n == 0
+            && p.head_dim.is_multiple_of(4)
+            && (p.head_dim <= 128 || half && p.head_dim <= 256)
+    }
+
+    /// [`Batch::attention`], with each token's weights outside the blocks `mask` lists for it
+    /// set to 0 (sparse attention; [`Batch::attention_tiled`] must say yes).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_masked(
+        &mut self,
+        q: &GpuBuf,
+        k: &GpuBuf,
+        v: &GpuBuf,
+        out: &GpuBuf,
+        scores: &GpuBuf,
+        p: &AttnParams<'_>,
+        quant: Option<&GpuQ>,
+        half_out: Option<&GpuHalf>,
+        mask: Option<(&GpuIds, Blocks)>,
+    ) {
         let per_launch = (scores.len() / (p.n_head * p.max_ctx) as usize).min(p.n_tok as usize);
         assert!(per_launch > 0, "attention scores scratch too small");
         assert!(p.head_dim <= ATTN_THREADS, "head_dim too large for CUDA");
@@ -3426,18 +3474,14 @@ impl<'a> Batch<'a> {
         }
         // Several tokens run as tiled products where the kernels take the shape.
         let g_n = p.n_head / p.n_kv;
-        if p.n_tok >= ATTN_TILED_MIN
-            && 32 % g_n == 0
-            && p.head_dim <= 128
-            && p.head_dim.is_multiple_of(4)
-        {
+        if self.attention_tiled(p) {
             assert!(
                 p.pos_dev.is_none(),
                 "tiled attention takes its positions from the host"
             );
             let gpu: &'a Gpu = self.gpu;
             let flash = gpu.attn_flash.iter().find(|(hd, _)| *hd == p.head_dim);
-            if let Some((_, f)) = flash.filter(|_| p.half) {
+            if let Some((_, f)) = flash.filter(|_| p.half && mask.is_none()) {
                 let mut l = self.call(f);
                 l.arg(&q.0).arg(&k.0).arg(&v.0).arg(&out.0);
                 match half_out {
@@ -3470,7 +3514,10 @@ impl<'a> Batch<'a> {
                     .attn_half
                     .as_ref()
                     .filter(|_| p.half && p.head_dim.is_multiple_of(32));
-                let mut l = self.call(half.map_or(gpu.other("attn_scores"), |h| &h.0));
+                let scores_h = |h: &'a (CudaFunction, CudaFunction, CudaFunction)| {
+                    if p.head_dim > 128 { &h.2 } else { &h.0 }
+                };
+                let mut l = self.call(half.map_or(gpu.other("attn_scores"), scores_h));
                 l.arg(&q.0)
                     .arg(&k.0)
                     .arg(&scores.0)
@@ -3489,12 +3536,19 @@ impl<'a> Batch<'a> {
                     shared_mem_bytes: 0,
                 };
                 self.launch(l, cfg);
+                let (sel, ratio, keep) = match mask {
+                    Some((sel, b)) => (sel, b.ratio as u32, b.keep as u32),
+                    None => (&gpu.zero_id, 0, 0),
+                };
                 let mut l = self.call(self.gpu.other("attn_softmax"));
                 l.arg(&scores.0)
                     .arg(&p.n_head)
                     .arg(&p.n_pos)
                     .arg(&p.max_ctx)
-                    .arg(&tok0);
+                    .arg(&tok0)
+                    .arg(&sel.0)
+                    .arg(&ratio)
+                    .arg(&keep);
                 self.launch(l, grid2(p.n_head as usize, n as usize, 256));
                 let mut l = self.call(half.map_or(gpu.other("attn_pv"), |h| &h.1));
                 l.arg(&scores.0)
@@ -3515,12 +3569,22 @@ impl<'a> Batch<'a> {
                         None => l.arg(&out.0).arg(&0u32),
                     };
                 }
-                // The tensor-core kernel takes 64 query rows a block.
-                let (rows, threads) = match half {
-                    Some(_) => ((n as usize).div_ceil((64 / g_n) as usize), 256),
-                    None => (rows, 2 * p.head_dim),
+                // The tensor-core kernel takes 64 query rows a block, and up to 128 values
+                // (grid z).
+                let (rows, parts, threads) = match half {
+                    Some(_) => (
+                        (n as usize).div_ceil((64 / g_n) as usize),
+                        p.head_dim.div_ceil(128),
+                        256,
+                    ),
+                    None => (rows, 1, 2 * p.head_dim),
                 };
-                self.launch(l, grid2(p.n_kv as usize, rows, threads));
+                let cfg = LaunchConfig {
+                    grid_dim: (p.n_kv, rows as u32, parts),
+                    block_dim: (threads, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                self.launch(l, cfg);
             }
             if let Some(quant) = quant {
                 self.quantize(At(out, 0), q_len, quant);
@@ -4511,6 +4575,7 @@ mod tests {
             (32, 8, 128, 1, 300),
             (32, 4, 128, 517, 64),
             (32, 8, 64, 1, 9),
+            (16, 2, 256, 70, 40),
         ] {
             let mut seed = 11u32;
             let mut rand = |n: usize| -> Vec<f32> {
@@ -4564,6 +4629,122 @@ mod tests {
                 err < 5e-3,
                 "{n_head}/{n_kv} heads of {head_dim}: max difference {err}"
             );
+        }
+    }
+
+    /// Sparse attention ([`Batch::attention_sparse`]) against a CPU reference: one query (the
+    /// decode kernels) and several (tiled products with the unkept blocks masked, f32 and f16;
+    /// head size 256 has no f32 tiles and takes `attention_sparse`'s own kernel), with chunks
+    /// that are sparse throughout and one that turns sparse partway. Needs an NVIDIA GPU.
+    #[test]
+    fn sparse_attention_matches_reference() {
+        for (n_head, n_kv, hd, pos, n, ratio, keep) in [
+            (16, 2, 256, 300, 40, 4, 32),
+            (16, 2, 256, 100, 70, 4, 30),
+            (8, 2, 128, 517, 37, 4, 64),
+            (16, 2, 256, 900, 1, 4, 64),
+            (8, 2, 128, 100, 1, 4, 16),
+        ] {
+            let mut seed = 7u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed >> 8
+            };
+            let mut rand = |m: usize| -> Vec<f32> {
+                (0..m).map(|_| next() as f32 / 8388608.0 - 1.0).collect()
+            };
+            let gpu = Gpu::new(&[0; 256], &[(0, 256)]).expect("CUDA device");
+            let (ctx, kv_dim, g_n) = (pos + n, n_kv * hd, n_head / n_kv);
+            let (qv, kv, vv) = (
+                rand(n * n_head * hd),
+                rand(ctx * kv_dim),
+                rand(ctx * kv_dim),
+            );
+            // Each token's kept blocks: `keep` distinct ones of its complete blocks.
+            let mut sel = vec![0u32; n * keep];
+            let mut s2 = 3u32;
+            for t in 0..n {
+                let blocks = (pos + t + 1) / ratio;
+                let mut ids: Vec<u32> = (0..blocks as u32).collect();
+                for i in (1..ids.len()).rev() {
+                    s2 = s2.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ids.swap(i, (s2 >> 8) as usize % (i + 1));
+                }
+                let k = blocks.min(keep);
+                sel[t * keep..t * keep + k].copy_from_slice(&ids[..k]);
+            }
+            let scale = 0.3;
+            let mut want = vec![0f32; n * n_head * hd];
+            for t in 0..n {
+                let np = pos + t + 1;
+                let nk = (np / ratio).min(keep);
+                let mut rows: Vec<usize> = (0..nk)
+                    .flat_map(|j| (0..ratio).map(move |i| (j, i)))
+                    .map(|(j, i)| sel[t * keep + j] as usize * ratio + i)
+                    .collect();
+                rows.extend(np - np % ratio..np);
+                for h in 0..n_head {
+                    let qh = &qv[(t * n_head + h) * hd..][..hd];
+                    let off = h / g_n * hd;
+                    let sc: Vec<f32> = rows
+                        .iter()
+                        .map(|&r| {
+                            let k = &kv[r * kv_dim + off..][..hd];
+                            scale * qh.iter().zip(k).map(|(a, b)| a * b).sum::<f32>()
+                        })
+                        .collect();
+                    let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let e: Vec<f32> = sc.iter().map(|s| (s - mx).exp()).collect();
+                    let sum: f32 = e.iter().sum();
+                    let o = &mut want[(t * n_head + h) * hd..][..hd];
+                    for (&r, &w) in rows.iter().zip(&e) {
+                        let v = &vv[r * kv_dim + off..][..hd];
+                        for (o, v) in o.iter_mut().zip(v) {
+                            *o += w / sum * v;
+                        }
+                    }
+                }
+            }
+            let (q, k, v) = (gpu.upload(&qv), gpu.upload(&kv), gpu.upload(&vv));
+            let mut ids = gpu.alloc_ids(sel.len());
+            gpu.write_ids(&mut ids, &sel);
+            let out = gpu.alloc(want.len());
+            let part = gpu.alloc(n * Batch::attention_scratch(n_head, hd, ctx));
+            let blk = Blocks {
+                n,
+                pos,
+                ratio,
+                keep,
+            };
+            for half in [false, true] {
+                let p = AttnParams {
+                    n_head: n_head as u32,
+                    n_kv: n_kv as u32,
+                    head_dim: hd as u32,
+                    n_tok: n as u32,
+                    n_pos: (pos + 1) as u32,
+                    kv_dim: kv_dim as u32,
+                    max_ctx: ctx as u32,
+                    scale,
+                    half,
+                    pos_dev: None,
+                };
+                let mut b = gpu.batch();
+                b.attention_sparse(At(&q, 0), &k, &v, At(&out, 0), &part, &ids, &p, blk);
+                b.finish();
+                let mut got = vec![0f32; want.len()];
+                gpu.read(&out, &mut got);
+                let err = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                let tol = if half && n > 1 { 5e-3 } else { 1e-4 };
+                assert!(
+                    err < tol,
+                    "{n_head}/{n_kv} heads of {hd}, {n} at {pos}, half {half}: max difference {err}"
+                );
+            }
         }
     }
 }

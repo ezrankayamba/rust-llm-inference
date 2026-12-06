@@ -2936,63 +2936,73 @@ GEMM_DIRECT(gemm_q6_k_direct_id, 210, gq6_k_hdr, dq6_k_load, dq6_k_dec, 1, , 0, 
 
 // attn_scores and attn_pv (below, in the other compile) on f16 tensor cores, with f32 sums:
 // the same grids and tiles of 32 query rows by 32 positions, staged as f16. head_dim a
-// multiple of 32, at most 128. Not under `precise`.
+// multiple of 32, at most 128 (`attn_scores_h`) or 256 (`attn_scores_h256`, whose staged
+// tiles take twice the shared memory, so it has a kernel of its own). Not under `precise`.
 //
 // Scores: a warp takes 16 query rows by 8 positions; Q is the product's rows, K its columns.
-#define AT_S 68  // words between staged rows of head_dim / 2: a warp's reads in 32 banks
-extern "C" __global__ void attn_scores_h(const float* q, const float* kc, float* scores,
-                                         uint n_head, uint n_kv, uint head_dim, uint n_pos,
-                                         uint kv_dim, uint max_ctx, float scale, uint tok0,
-                                         uint n_tok) {
-    __shared__ uint kt[32 * AT_S];
-    __shared__ uint qt[32 * AT_S];
-    uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = 32 / g_n;
-    uint base = blockIdx.y * 32, t0 = blockIdx.z * tpt;
-    uint t_end = min(t0 + tpt, n_tok);
-    if (base >= n_pos + tok0 + t_end - 1) return;
-    uint n4 = head_dim / 4;
-    float4 kr[4], qr[4];
-    #pragma unroll
-    for (uint j = 0; j < 4; j++) {
-        uint i = tid + j * blockDim.x, r = i / n4, d = 4 * (i % n4), t = t0 + r / g_n;
-        kr[j] = qr[j] = make_float4(0, 0, 0, 0);
-        if (i >= 32 * n4) continue;
-        if (base + r < n_pos + tok0 + t_end - 1)
-            kr[j] = *(const float4*)(kc + (ulong)(base + r) * kv_dim + blockIdx.x * head_dim + d);
-        if (t < n_tok)
-            qr[j] = *(const float4*)(
-                q + ((ulong)(tok0 + t) * n_head + blockIdx.x * g_n + r % g_n) * head_dim + d);
-    }
-    #pragma unroll
-    for (uint j = 0; j < 4; j++) {
-        uint i = tid + j * blockDim.x, r = i / n4, w = 2 * (i % n4);
-        if (i >= 32 * n4) continue;
-        kt[r * AT_S + w] = f2h(kr[j].x) | ((uint)f2h(kr[j].y) << 16);
-        kt[r * AT_S + w + 1] = f2h(kr[j].z) | ((uint)f2h(kr[j].w) << 16);
-        qt[r * AT_S + w] = f2h(qr[j].x) | ((uint)f2h(qr[j].y) << 16);
-        qt[r * AT_S + w + 1] = f2h(qr[j].z) | ((uint)f2h(qr[j].w) << 16);
-    }
-    __syncthreads();
-    uint lane = tid % 32, warp = tid / 32, gi = lane / 4, gj = lane % 4;
-    uint rg = warp % 2, oc = warp / 2;
-    float c[4] = {0, 0, 0, 0};
-    for (uint k = 0; k < head_dim / 16; k++) {
-        const uint* ap = qt + (16 * rg + gi) * AT_S + 8 * k + gj;
-        const uint* bp = kt + (8 * oc + gi) * AT_S + 8 * k + gj;
-        uint a[4] = {ap[0], ap[8 * AT_S], ap[4], ap[8 * AT_S + 4]};
-        mma16_f16(a, bp[0], bp[4], c);
-    }
-    #pragma unroll
-    for (uint j = 0; j < 4; j++) {
-        uint r = 16 * rg + gi + 8 * (j / 2), p = 8 * oc + 2 * gj + j % 2, t = t0 + r / g_n;
-        if (t < n_tok && base + p < n_pos + tok0 + t)
-            scores[((ulong)t * n_head + blockIdx.x * g_n + r % g_n) * max_ctx + base + p] =
-                c[j] * scale;
-    }
+// AT_S: words between staged rows (head_dim / 2 and 4), so a warp's reads fall in 32 banks.
+#define ATTN_SCORES_H(NAME, AT_S)                                                              \
+extern "C" __global__ void NAME(const float* q, const float* kc, float* scores, uint n_head,   \
+                                uint n_kv, uint head_dim, uint n_pos, uint kv_dim,             \
+                                uint max_ctx, float scale, uint tok0, uint n_tok) {            \
+    __shared__ uint kt[32 * AT_S];                                                             \
+    __shared__ uint qt[32 * AT_S];                                                             \
+    uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = 32 / g_n;                               \
+    uint base = blockIdx.y * 32, t0 = blockIdx.z * tpt;                                        \
+    uint t_end = min(t0 + tpt, n_tok);                                                         \
+    if (base >= n_pos + tok0 + t_end - 1) return;                                              \
+    uint n4 = head_dim / 4;                                                                    \
+    /* Four 16-byte words of each tile a thread at a time, all read before the first store. */ \
+    for (uint h0 = 0; h0 < 32 * n4; h0 += 4 * blockDim.x) {                                    \
+        float4 kr[4], qr[4];                                                                   \
+        _Pragma("unroll")                                                                      \
+        for (uint j = 0; j < 4; j++) {                                                         \
+            uint i = h0 + tid + j * blockDim.x, r = i / n4, d = 4 * (i % n4);                  \
+            uint t = t0 + r / g_n;                                                             \
+            kr[j] = qr[j] = make_float4(0, 0, 0, 0);                                           \
+            if (i >= 32 * n4) continue;                                                        \
+            if (base + r < n_pos + tok0 + t_end - 1)                                           \
+                kr[j] = *(const float4*)(kc + (ulong)(base + r) * kv_dim                       \
+                                         + blockIdx.x * head_dim + d);                         \
+            if (t < n_tok)                                                                     \
+                qr[j] = *(const float4*)(                                                      \
+                    q + ((ulong)(tok0 + t) * n_head + blockIdx.x * g_n + r % g_n) * head_dim   \
+                    + d);                                                                      \
+        }                                                                                      \
+        _Pragma("unroll")                                                                      \
+        for (uint j = 0; j < 4; j++) {                                                         \
+            uint i = h0 + tid + j * blockDim.x, r = i / n4, w = 2 * (i % n4);                  \
+            if (i >= 32 * n4) continue;                                                        \
+            kt[r * AT_S + w] = f2h(kr[j].x) | ((uint)f2h(kr[j].y) << 16);                      \
+            kt[r * AT_S + w + 1] = f2h(kr[j].z) | ((uint)f2h(kr[j].w) << 16);                  \
+            qt[r * AT_S + w] = f2h(qr[j].x) | ((uint)f2h(qr[j].y) << 16);                      \
+            qt[r * AT_S + w + 1] = f2h(qr[j].z) | ((uint)f2h(qr[j].w) << 16);                  \
+        }                                                                                      \
+    }                                                                                          \
+    __syncthreads();                                                                           \
+    uint lane = tid % 32, warp = tid / 32, gi = lane / 4, gj = lane % 4;                       \
+    uint rg = warp % 2, oc = warp / 2;                                                         \
+    float c[4] = {0, 0, 0, 0};                                                                 \
+    for (uint k = 0; k < head_dim / 16; k++) {                                                 \
+        const uint* ap = qt + (16 * rg + gi) * AT_S + 8 * k + gj;                              \
+        const uint* bp = kt + (8 * oc + gi) * AT_S + 8 * k + gj;                               \
+        uint a[4] = {ap[0], ap[8 * AT_S], ap[4], ap[8 * AT_S + 4]};                            \
+        mma16_f16(a, bp[0], bp[4], c);                                                         \
+    }                                                                                          \
+    _Pragma("unroll")                                                                          \
+    for (uint j = 0; j < 4; j++) {                                                             \
+        uint r = 16 * rg + gi + 8 * (j / 2), p = 8 * oc + 2 * gj + j % 2, t = t0 + r / g_n;    \
+        if (t < n_tok && base + p < n_pos + tok0 + t)                                          \
+            scores[((ulong)t * n_head + blockIdx.x * g_n + r % g_n) * max_ctx + base + p] =    \
+                c[j] * scale;                                                                  \
+    }                                                                                          \
 }
+ATTN_SCORES_H(attn_scores_h, 68)
+ATTN_SCORES_H(attn_scores_h256, 132)
 
 // The weighted sums of V: 256 threads a block; a warp takes 16 query rows by head_dim / 4
 // values, the scores its product's rows and V, staged with a row per value, its columns.
+// A head_dim over 128 is split into parts of 128 values (blockIdx.z), each reading the scores.
 // With `half` the result goes to oh as f16 too, for the output projection.
 #define AV_S 20  // words between staged rows of 16
 #define PVH_R 64  // query rows a block
@@ -3001,7 +3011,7 @@ extern "C" __global__ void attn_scores_h(const float* q, const float* kc, float*
     for (uint j = 0; j < 4; j++) {                                                             \
         uint i = tid + j * blockDim.x, p = i / n4;                                             \
         vr[j] = i < 32 * n4 && (BASE) + p < limit                                              \
-            ? *(const float4*)(vc + (ulong)((BASE) + p) * kv_dim + blockIdx.x * head_dim       \
+            ? *(const float4*)(vc + (ulong)((BASE) + p) * kv_dim + blockIdx.x * head_dim + d0  \
                                + 4 * (i % n4))                                                 \
             : make_float4(0, 0, 0, 0);                                                         \
     }                                                                                          \
@@ -3024,7 +3034,8 @@ extern "C" __global__ void attn_pv_h(const float* scores, const float* vc, float
     __shared__ uint ps[PVH_R * AV_S];
     uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = PVH_R / g_n, t0 = blockIdx.y * tpt;
     uint t_end = min(t0 + tpt, n_tok), limit = n_pos + tok0 + t_end - 1;
-    uint n4 = head_dim / 4, no = head_dim * PVH_R / 1024;
+    uint hdb = min(head_dim, 128u), d0 = blockIdx.z * hdb;
+    uint n4 = hdb / 4, no = hdb * PVH_R / 1024;
     uint lane = tid % 32, warp = tid / 32, gi = lane / 4, gj = lane % 4;
     uint rg = warp % (PVH_R / 16), o0 = (warp / (PVH_R / 16)) * no;
     float c[PVH_R / 8][4];
@@ -3071,7 +3082,7 @@ extern "C" __global__ void attn_pv_h(const float* scores, const float* vc, float
     for (uint j = 0; j < PVH_R / 2; j++) {
         uint o = j / 4, r = 16 * rg + gi + 8 * (j / 2 % 2), t = t0 + r / g_n;
         if (o >= no || t >= n_tok) continue;
-        uint d = 8 * (o0 + o) + 2 * gj + j % 2;
+        uint d = d0 + 8 * (o0 + o) + 2 * gj + j % 2;
         ulong at = ((ulong)(tok0 + t) * n_head + blockIdx.x * g_n + r % g_n) * head_dim + d;
         out[at] = c[o][j % 4];
         if (half) oh[at] = f2h(c[o][j % 4]);
@@ -3851,18 +3862,35 @@ extern "C" __global__ void attn_scores(const float* q, const float* kc, float* s
 }
 
 // Softmax of each row of scores in place: one block per query head (x) and token (y).
+// With `ratio` (sparse attention), a token past `keep` complete blocks of that many positions
+// attends only to the blocks its row of `sel` lists (`keep` a token, by the chunk's token
+// index) and its incomplete one; the others' weights are 0. At most SM_BITS * 32 blocks.
+#define SM_BITS 2048
 extern "C" __global__ void attn_softmax(float* scores, uint n_head, uint n_pos, uint max_ctx,
-                                        uint tok0) {
+                                        uint tok0, const uint* sel, uint ratio, uint keep) {
     __shared__ float red[32];
+    __shared__ uint kept[SM_BITS];
     float* sc = scores + ((ulong)blockIdx.y * n_head + blockIdx.x) * max_ctx;
     uint n = n_pos + tok0 + blockIdx.y;
+    uint full = ratio && n / ratio > keep ? n - n % ratio : 0;  // masked below this
+    if (full) {
+        uint words = (n / ratio + 31) / 32;
+        for (uint w = threadIdx.x; w < words; w += blockDim.x) kept[w] = 0;
+        __syncthreads();
+        const uint* s = sel + (ulong)(tok0 + blockIdx.y) * keep;
+        for (uint j = threadIdx.x; j < keep; j += blockDim.x) atomicOr(&kept[s[j] / 32], 1u << s[j] % 32);
+        __syncthreads();
+    }
+    auto on = [&](uint t) { return t >= full || (kept[t / ratio / 32] >> (t / ratio % 32) & 1); };
     float mx = NEG_INF;
-    for (uint t = threadIdx.x; t < n; t += blockDim.x) mx = fmaxf(mx, sc[t]);
+    for (uint t = threadIdx.x; t < n; t += blockDim.x)
+        if (on(t)) mx = fmaxf(mx, sc[t]);
     mx = block_max(mx, red);
     float sum = 0;
-    for (uint t = threadIdx.x; t < n; t += blockDim.x) sum += expf(sc[t] - mx);
+    for (uint t = threadIdx.x; t < n; t += blockDim.x)
+        if (on(t)) sum += expf(sc[t] - mx);
     sum = block_sum(sum, red);
-    for (uint t = threadIdx.x; t < n; t += blockDim.x) sc[t] = expf(sc[t] - mx) / sum;
+    for (uint t = threadIdx.x; t < n; t += blockDim.x) sc[t] = on(t) ? expf(sc[t] - mx) / sum : 0.0f;
 }
 
 // The weighted sums of V: one block of 2 head_dim threads per KV head (x) and tile of query
