@@ -866,6 +866,7 @@ impl Model {
     pub fn prompt_slice(&self) -> usize {
         match &self.accel {
             Some(a) if a.layers() == self.cfg.n_layer => a.prompt_slice(),
+            _ if self.qwen4.is_some() => qwen4::CPU_CHUNK,
             _ => PROMPT_SLICE,
         }
     }
