@@ -3,6 +3,26 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4's BF16 stream-mixing and DeltaNet gate matrices on the f16 GEMM (RTX 5090)
+
+Qwen4's BF16 matrices ran on the f32 matmul in prompts: 21% of a 4096-token prompt's GPU time,
+nearly all of it `hc_ffn` down and up (260 x 8192 and 8192 x 256, 40 layers, 175 GFLOP a
+512-token chunk). They now take the f16 GEMM like the quantized ones (`dequant_bf16` existed);
+the indexer's projections stay on f32, since they pick the blocks sparse attention keeps and
+the check below (512 tokens) never reaches sparse attention. A matrix larger than the GEMM's
+weight scratch now stays off the GEMM: the output head, which a pass of 129+ logit rows
+reached and failed an assertion on.
+
+Accuracy: `eval_quant --batch --ref-cpu --tokens 512` on README.md (the int8 side as one
+prompt, all 40 layers on the GPU; the f32 reference on the CPU): before 3 runs KL mean
+0.0075-0.0083, top-1 97.1-97.7%; after 0.0078 and 0.0071, top-1 97.3% and 96.9%; per site
+alone (`hc`, `ix`, `ba`) 0.0076, 0.0071, 0.0079. Batched prompts aren't reproducible run to
+run, so one logit row's KL (0.0034-0.0117 for one setting) can't tell these apart.
+
+`bench --gpu-layers 999`, tok/s, two runs each: pp512 3525-3554 -> 3973, 3958; pp4096
+4216-4252 -> 4839, 4834 (llama.cpp 74e7f44: 5069-6117 and 5257-5456 in this session's runs
+with the indexer on the GEMM too, where rli ran 3695-4007 and 4804-4845).
+
 ## 2026-12-06: Qwen4's sparse attention on the decode and tensor-core kernels (RTX 5090)
 
 At depth 4096 a decoded token spent 147 us a layer on attention (`attention_sparse` 98,
