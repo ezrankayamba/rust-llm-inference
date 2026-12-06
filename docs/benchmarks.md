@@ -3,6 +3,18 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4-35B-A3B on the CPU of the RTX 5090 PC (Core Ultra 9 285, 24 threads)
+
+`bench --gpu-layers 0 --threads 24 --pp 512 --tg 64 --reps 2` against `llama-bench -dev none
+-ngl 0 -t 24` (74e7f44), alternating with 30 s rests, at eaababd (both BF16 fixes):
+
+| round | rli pp512 | llama.cpp pp512 | ratio | rli tg64 | llama.cpp tg64 | ratio |
+|---|---|---|---|---|---|---|
+| 1 | 90.1 | 130.79 | 0.69 | 14.4 | 16.11 | 0.89 |
+| 2 | 86.2 | 137.14 | 0.63 | 12.8 | 16.57 | 0.77 |
+
+Before the BF16 fixes rli ran pp512 16.2, 18.0 and tg64 9.5, 7.5 here. Not yet profiled.
+
 ## 2026-12-06: Qwen4-35B-A3B with BF16 rows converted once per CPU matmul (M4)
 
 The f32 matmul's fallback called `dot_row` per token, converting each BF16 row again for every
