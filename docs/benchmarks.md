@@ -3,6 +3,24 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4-35B-A3B with BF16 rows dequantized in one loop (M4, Metal, 29 layers)
+
+`dequantize_row` decoded BF16 a value at a time through `dequantize_block`'s match; Qwen4's
+stream-mixing matrices are BF16, and that was 60% of a CPU prompt (`sample` on a CPU-only
+pp256). Now one loop the compiler vectorizes: CPU-only pp256 14.1 -> 75.2 tok/s.
+
+Metal with 29 layers offloaded (the rest on the CPU, which this model's 30.6 GB needs on a 24 GB
+Mac), alternating with llama.cpp (`-ngl 29`) and 45 s rests, `bench --pp 512 --tg 128 --reps 3`:
+
+| | rli before | rli after | llama.cpp | after / llama.cpp |
+|---|---|---|---|---|
+| pp512 | 23.2, 41.8 | 128.0, 124.9 | 132.45, 132.88 | 0.97, 0.94 |
+| tg128 | 11.5, 16.2 | 20.8, 21.5 | 18.06, 19.25 | 1.15, 1.12 |
+
+llama.cpp runs the CPU layers' prompt matmuls on the GPU too (op offload; `-nopo 1` gave it
+pp512 66.2). 40 layers on Metal run out of GPU memory in a prompt here; 33 layers decode at the
+same speed (20.6) and run prompts slower (95.0).
+
 ## 2026-12-06: Qwen4's BF16 stream-mixing and DeltaNet gate matrices on the f16 GEMM (RTX 5090)
 
 Qwen4's BF16 matrices ran on the f32 matmul in prompts: 21% of a 4096-token prompt's GPU time,
