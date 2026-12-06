@@ -865,7 +865,7 @@ impl Model {
     /// the largest pass of an accelerator that runs every layer, else [`PROMPT_SLICE`].
     pub fn prompt_slice(&self) -> usize {
         match &self.accel {
-            Some(a) if a.layers() == self.layers.len() => a.prompt_slice(),
+            Some(a) if a.layers() == self.cfg.n_layer => a.prompt_slice(),
             _ => PROMPT_SLICE,
         }
     }

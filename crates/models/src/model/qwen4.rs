@@ -435,8 +435,14 @@ impl Model {
         let n = ids.len();
         let mut last = Vec::new();
         let mut logits = Vec::new();
-        for (c, chunk) in ids.chunks(CPU_CHUNK).enumerate() {
-            let at = c * CPU_CHUNK;
+        // The CPU's chunks, or an accelerator's that runs every layer (on CUDA past 128 tokens
+        // its matrices take the f16 GEMM).
+        let size = match &self.accel {
+            Some(a) if a.layers() == self.cfg.n_layer => a.prompt_slice(),
+            _ => CPU_CHUNK,
+        };
+        for (c, chunk) in ids.chunks(size).enumerate() {
+            let at = c * size;
             let (pos, m) = (start + at, chunk.len());
             let hist = &hist[..back + at + m];
             let mut x = self.q4_embed(chunk, wide);

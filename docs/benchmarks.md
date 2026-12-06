@@ -3,6 +3,27 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: Qwen4's prompt matrices on the f16 GEMM (RTX 5090, CUDA)
+
+Qwen4's forward pass cut every prompt into the CPU's 128-token chunks even with every layer on
+the GPU, one short of the f16 GEMM's 129 (`GEMM_MIN_TOKENS`), so its 304 Q8_0 matrices, which
+have no int8 kernel, ran as f32 matmuls (52% of a prompt). Now the chunks are the GPU's (512),
+`mm_each` sends each quantized matrix of a group to the GEMM where a BF16 one beside it used to
+keep the whole group in f32, and the shared expert takes the paths every other matrix does
+(it was f32 since the first int8 kernels). `bench --gpu-layers 999`, two runs each, tok/s:
+
+| | before (898bf6e) | after |
+|---|---:|---:|
+| pp512 | 1314.7, 1308.9 | 3358.2, 3309.4 |
+| pp4096 | 1044.6, 1044.3 | 2008.9, 2006.2 |
+| tg128 | 90.6, 90.0 | 89.3, 90.1 |
+
+llama.cpp on the same day's runs: pp512 4581-5264, pp4096 4826-5812. `RLI_CUDA_PROF=1` over 512
+tokens now: f32 BF16 20% (the FFN stream mix, beta/alpha and the indexer keep f32 activations),
+the experts' lean matmuls 14%, `delta_net` 13%, f16 GEMMs 16%, attention 7%. Accuracy: a
+~450-token prompt with every layer on the GPU, default mode, against the CPU's `--precise`: KL
+0.0042, max 1.24, top 5 the same (the CPU's own int8 path: KL 0.045, its top 5 reordered).
+
 ## 2026-12-06: DeltaNet's state in registers on CUDA (RTX 5090, Qwen4-35B-A3B)
 
 `delta_net` ran a block per value head (32 blocks), each thread a state column read from and

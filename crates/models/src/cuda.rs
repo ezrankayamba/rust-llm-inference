@@ -355,16 +355,24 @@ fn mm_each(
     }
     let (ws, ys): (Vec<&Weight>, Vec<At<'_>>) = rest.into_iter().map(|(&w, &y)| (w, y)).unzip();
     let (ws, ys) = (&ws[..], &ys[..]);
-    if int8 && !ws.iter().any(float) && ws.iter().all(|w| b.has_gemm(w.ty, w.cols, n)) {
+    // The rest of a long prompt's quantized matrices are written out as f16 for the GEMM; a
+    // float matrix among them keeps f32 activations alone.
+    let gemm = |w: &Weight| int8 && !float(&w) && b.has_gemm(w.ty, w.cols, n);
+    let (half, rest): (Vec<_>, Vec<_>) = ws.iter().zip(ys).partition(|(w, _)| gemm(w));
+    if !half.is_empty() {
         if fed != Fed::Half {
             b.to_f16(x, n * ws[0].cols, &s.xh);
         }
-        for (w, &y) in ws.iter().zip(ys) {
+        for &(w, &y) in &half {
             b.dequant(w.ty, w.rows, w.cols, w.offset, &s.wh);
             b.gemm(w.rows, w.cols, &s.wh, &s.xh, y, n);
         }
+    }
+    if rest.is_empty() {
         return;
     }
+    let (ws, ys): (Vec<&Weight>, Vec<At<'_>>) = rest.into_iter().map(|(&w, &y)| (w, y)).unzip();
+    let (ws, ys) = (&ws[..], &ys[..]);
     if fed != Fed::Q && wants_q(b, ws, n, int8) {
         b.quantize(x, n * ws[0].cols, &s.xq);
     }
@@ -681,7 +689,7 @@ fn moe(
     b.moe_combine(x, tmp, At(&s.route_w, 0), w_stride, k, n_embd, n);
     if let Some((_, e)) = shared {
         let out = At(&s.tmp, n * k * n_embd);
-        ffn(b, s, e, out, n, false, Fed::No, false);
+        ffn(b, s, e, out, n, int8, Fed::No, false);
         b.moe_combine(x, out, At(&s.route_w, k), w_stride, 1, n_embd, n);
     }
     if let Some(e) = ungated {
