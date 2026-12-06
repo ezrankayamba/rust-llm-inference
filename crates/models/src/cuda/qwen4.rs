@@ -303,9 +303,9 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
     let w = model.qwen4.as_deref().expect("Qwen4 weights");
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
-    // A DeltaNet block per value head with a thread per key dim; attention heads of a size
+    // DeltaNet's state in a warp's registers, four columns a warp; attention heads of a size
     // `norm_rope` takes.
-    if q.dk > 256 || !Batch::has_norm_rope(c.head_dim) {
+    if q.dk > 256 || !q.dk.is_multiple_of(4) || !Batch::has_norm_rope(c.head_dim) {
         return Err(BackendError(format!(
             "Qwen4 with key heads of {} and attention heads of {}: no CUDA kernel",
             q.dk, c.head_dim

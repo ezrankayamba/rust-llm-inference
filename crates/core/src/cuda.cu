@@ -4062,53 +4062,102 @@ extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ul
     }
 }
 
-// Gated DeltaNet, a block per value head h and a thread per state column j (dk rounded up to
-// a warp; the threads past dk only take part in the sums), over n tokens in order. Per token: q and k (key head h % n_k) scaled to unit
-// length; S = decay S; delta = (v - k^T S) beta; S += k delta^T; o = q^T S / sqrt(dk), computed
-// from the old S as decay q^T S + (q . k) delta; then o is RMS-normed over the head, times
-// norm and sigmoid(z). beta = sigmoid(ba[t][h]), decay = exp(softplus(ba[t][n_v + h] +
-// dt_bias[h]) a[h]).
-extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const float* z,
-                                     ulong z_off, const float* ba, ulong ba_off,
-                                     const float* dt_bias, const float* a, const float* norm,
+// Gated DeltaNet, a warp per DN_COLS state columns j0.. of value head h, over n tokens in order;
+// the columns' state stays in registers, lane l holding rows l, l + 32, ... (dk <= 32 DN_ROWS).
+// Columns of S update independently, so the warps share nothing. Per token: q and k (key head
+// h % n_k) scaled to unit length; S = decay S; delta = (v - k^T S) beta; S += k delta^T;
+// o = q^T S / sqrt(dk), computed from the old S as decay q^T S + (q . k) delta, written to o
+// unnormed (`delta_norm` norms it over the head). beta = sigmoid(ba[t][h]), decay =
+// exp(softplus(ba[t][n_v + h] + dt_bias[h]) a[h]).
+#define DN_COLS 4
+#define DN_ROWS 8
+extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const float* ba,
+                                     ulong ba_off, const float* dt_bias, const float* a,
                                      float* S, float* o, ulong o_off, uint n, uint dk, uint n_k,
-                                     uint n_v, uint ch, uint zstride, float eps, float scale) {
-    __shared__ float red[32];
-    __shared__ float kq[2 * 256];
-    uint h = blockIdx.x, j = threadIdx.x, kh = h % n_k;
-    bool on = j < dk;
-    float* Sh = S + (ulong)h * dk * dk;
+                                     uint n_v, uint ch, float eps, float scale) {
+    uint lane = threadIdx.x % 32;
+    uint w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, per_head = dk / DN_COLS;
+    if (w >= n_v * per_head) return;
+    uint h = w / per_head, j0 = (w % per_head) * DN_COLS, kh = h % n_k;
+    float* Sh = S + (ulong)h * dk * dk + j0;
+    float st[DN_ROWS][DN_COLS];
+#pragma unroll
+    for (uint r = 0; r < DN_ROWS; r++) {
+        uint i = lane + 32 * r;
+#pragma unroll
+        for (uint c = 0; c < DN_COLS; c++) st[r][c] = i < dk ? Sh[(ulong)i * dk + c] : 0.0f;
+    }
+    const float al_bias = dt_bias[h], a_h = a[h];
     for (uint t = 0; t < n; t++) {
         const float* row = qkv + qkv_off + (ulong)t * ch;
-        float qv = on ? row[kh * dk + j] : 0.0f;
-        float kv = on ? row[(n_k + kh) * dk + j] : 0.0f;
-        float vv = on ? row[2 * n_k * dk + h * dk + j] : 0.0f;
-        qv *= rsqrtf(block_sum(qv * qv, red) + eps);
-        kv *= rsqrtf(block_sum(kv * kv, red) + eps);
-        float qk = block_sum(qv * kv, red);
-        if (on) {
-            kq[j] = kv;
-            kq[dk + j] = qv;
+        float qv[DN_ROWS], kv[DN_ROWS];
+        float nq = 0, nk = 0;
+#pragma unroll
+        for (uint r = 0; r < DN_ROWS; r++) {
+            uint i = lane + 32 * r;
+            qv[r] = i < dk ? row[kh * dk + i] : 0.0f;
+            kv[r] = i < dk ? row[(n_k + kh) * dk + i] : 0.0f;
+            nq += qv[r] * qv[r];
+            nk += kv[r] * kv[r];
         }
-        __syncthreads();
+        float vv[DN_COLS];
+#pragma unroll
+        for (uint c = 0; c < DN_COLS; c++) vv[c] = row[2 * n_k * dk + h * dk + j0 + c];
         const float* bt = ba + ba_off + (ulong)t * 2 * n_v;
         float beta = sigmoidf(bt[h]);
-        float al = bt[n_v + h] + dt_bias[h];
-        float decay = expf((al > 20.0f ? al : logf(1.0f + expf(al))) * a[h]);
-        float ks = 0, qs = 0;
-        for (uint i = 0; on && i < dk; i++) {
-            float sv = Sh[(ulong)i * dk + j];
-            ks += kq[i] * sv;
-            qs += kq[dk + i] * sv;
+        float al = bt[n_v + h] + al_bias;
+        float decay = expf((al > 20.0f ? al : logf(1.0f + expf(al))) * a_h);
+        float rq = rsqrtf(warp_sum(nq) + eps), rk = rsqrtf(warp_sum(nk) + eps);
+        float qk = 0;
+#pragma unroll
+        for (uint r = 0; r < DN_ROWS; r++) {
+            qv[r] *= rq;
+            kv[r] *= rk;
+            qk += qv[r] * kv[r];
         }
-        float delta = (vv - decay * ks) * beta;
-        float out = on ? (decay * qs + qk * delta) * scale : 0.0f;
-        for (uint i = 0; on && i < dk; i++) Sh[(ulong)i * dk + j] = decay * Sh[(ulong)i * dk + j] + kq[i] * delta;
-        float ms = block_sum(out * out, red) / (float)dk;
-        if (on) {
-            float zv = z[z_off + (ulong)t * zstride + h * dk + j];
-            o[o_off + (ulong)t * n_v * dk + h * dk + j] = out * rsqrtf(ms + eps) * norm[j] * sigmoidf(zv);
+        qk = warp_sum(qk);
+        float out_c = 0;
+#pragma unroll
+        for (uint c = 0; c < DN_COLS; c++) {
+            float ks = 0, qs = 0;
+#pragma unroll
+            for (uint r = 0; r < DN_ROWS; r++) {
+                ks += kv[r] * st[r][c];
+                qs += qv[r] * st[r][c];
+            }
+            ks = warp_sum(ks);
+            qs = warp_sum(qs);
+            float delta = (vv[c] - decay * ks) * beta;
+            float out = (decay * qs + qk * delta) * scale;
+            if (lane == c) out_c = out;
+#pragma unroll
+            for (uint r = 0; r < DN_ROWS; r++) st[r][c] = decay * st[r][c] + kv[r] * delta;
         }
+        if (lane < DN_COLS) o[o_off + (ulong)t * n_v * dk + h * dk + j0 + lane] = out_c;
+    }
+#pragma unroll
+    for (uint r = 0; r < DN_ROWS; r++) {
+        uint i = lane + 32 * r;
+#pragma unroll
+        for (uint c = 0; c < DN_COLS; c++)
+            if (i < dk) Sh[(ulong)i * dk + c] = st[r][c];
+    }
+}
+
+// DeltaNet's output, a block per (token, value head) of dk: RMS-normed over the head, times
+// norm and sigmoid(z), in place.
+extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulong z_off,
+                                      const float* norm, uint n_v, uint dk, uint zstride,
+                                      float eps) {
+    __shared__ float red[32];
+    uint t = blockIdx.x / n_v, h = blockIdx.x % n_v, j = threadIdx.x;
+    bool on = j < dk;
+    float* oh = o + o_off + (ulong)blockIdx.x * dk;
+    float v = on ? oh[j] : 0.0f;
+    float ms = block_sum(v * v, red) / (float)dk;
+    if (on) {
+        float zv = z[z_off + (ulong)t * zstride + h * dk + j];
+        oh[j] = v * rsqrtf(ms + eps) * norm[j] * sigmoidf(zv);
     }
 }
 

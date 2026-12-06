@@ -136,7 +136,8 @@ const GEMM_PARTS_MAX: usize = 16;
 const GEMM_BLOCKS_MIN: usize = 256;
 /// Fewest tokens the f16 GEMM is used for.
 pub const GEMM_MIN_TOKENS: usize = 129;
-const OTHER_KERNELS: [&str; 35] = [
+const OTHER_KERNELS: [&str; 36] = [
+    "delta_norm",
     "index_pool",
     "index_scores",
     "index_topk",
@@ -263,6 +264,8 @@ impl Blocks {
 /// Positions a block of [`Batch::attention_sparse`] scores at a time (`SPARSE_CHUNK`), and its
 /// threads.
 const SPARSE_CHUNK: usize = 256;
+/// State columns a warp of [`Batch::delta_net`] holds (`DN_COLS` in cuda.cu).
+const DN_COLS: usize = 4;
 const SPARSE_THREADS: u32 = 128;
 /// Threads of `index_topk`: a multiple of 32 (its scans).
 const TOPK_THREADS: u32 = 256;
@@ -2865,28 +2868,41 @@ impl<'a> Batch<'a> {
         assert!(ba.1 + n * 2 * n_v <= ba.0.len() && o.1 + n * vd <= o.0.len());
         assert!(dt_bias.len() == n_v && a.len() == n_v && norm.len() == dk);
         assert!(s.len() == n_v * dk * dk);
-        let offs = [qkv.1 as u64, z.1 as u64, ba.1 as u64, o.1 as u64];
+        assert!(dk.is_multiple_of(DN_COLS));
+        let offs = [qkv.1 as u64, ba.1 as u64, o.1 as u64];
         let u = |v: usize| u32::try_from(v).expect("fits u32");
-        let dims = [u(n), u(dk), u(n_k), u(n_v), u(ch), u(zstride)];
+        let dims = [u(n), u(dk), u(n_k), u(n_v), u(ch)];
         let scale = 1.0 / (dk as f32).sqrt();
         let mut l = self.call(self.gpu.other("delta_net"));
         l.arg(&qkv.0.0)
             .arg(&offs[0])
-            .arg(&z.0.0)
-            .arg(&offs[1])
             .arg(&ba.0.0)
-            .arg(&offs[2])
+            .arg(&offs[1])
             .arg(&dt_bias.0)
             .arg(&a.0)
-            .arg(&norm.0)
             .arg(&s.0)
             .arg(&o.0.0)
-            .arg(&offs[3]);
+            .arg(&offs[2]);
         for v in &dims {
             l.arg(v);
         }
         l.arg(&eps).arg(&scale);
-        self.launch(l, grid(n_v, dk.next_multiple_of(32) as u32));
+        // A warp per DN_COLS columns of a head, four warps a block.
+        let warps = n_v * dk / DN_COLS;
+        self.launch(l, grid(warps.div_ceil(4), 128));
+        let (o_off, z_off) = (o.1 as u64, z.1 as u64);
+        let dims = [u(n_v), u(dk), u(zstride)];
+        let mut l = self.call(self.gpu.other("delta_norm"));
+        l.arg(&o.0.0)
+            .arg(&o_off)
+            .arg(&z.0.0)
+            .arg(&z_off)
+            .arg(&norm.0);
+        for v in &dims {
+            l.arg(v);
+        }
+        l.arg(&eps);
+        self.launch(l, grid(n * n_v, dk.next_multiple_of(32) as u32));
     }
 
     /// `a *= sigmoid(b)` for `m` tokens of `nh` heads of `w` values: `a` contiguous, `b` laid

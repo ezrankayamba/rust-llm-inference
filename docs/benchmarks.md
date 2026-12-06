@@ -3,6 +3,26 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-06: DeltaNet's state in registers on CUDA (RTX 5090, Qwen4-35B-A3B)
+
+`delta_net` ran a block per value head (32 blocks), each thread a state column read from and
+written to memory every token. Now a warp takes four columns of a head with their state in
+registers (columns update independently, so 1024 warps share nothing), and the norm over the
+head is a launch of its own (`delta_norm`). `bench --gpu-layers 999`, two runs each, tok/s:
+
+| | before (adf0463) | after |
+|---|---:|---:|
+| pp512 | 801.9, 789.4 | 1314.7, 1308.9 |
+| pp4096 | 691.4, 689.4 | 1044.6, 1044.3 |
+| tg128 | 87.9, 87.3 | 90.6, 90.0 |
+
+`RLI_CUDA_PROF=1` over a 512-token prompt: `delta_net` 2248 us a layer -> 150 (43% of the
+prompt -> 4%); the f32 Q8_0 matmuls are now 52%. GPU at 2.9 GHz as before.
+`dump_logits --precise` token by token against the CPU: 1.1e-5 at ~35 tokens, 0.0019 at ~450,
+1.04 at 3175 (was 1.2e-4: the old kernel summed each column in the CPU's order, and Qwen4
+amplifies a change of order: two batched runs of that prompt, whose f32 matmuls add their parts
+in no fixed order, land 1.04 apart); top 5 the same throughout.
+
 ## 2026-12-05: Qwen4-35B-A3B on CUDA, first support (RTX 5090, Windows)
 
 Qwen4-35B-A3B Q4_K_M at adf0463, every layer on the GPU (20.8 GB of weights; the n-gram table
