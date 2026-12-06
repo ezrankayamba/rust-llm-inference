@@ -356,8 +356,11 @@ fn mm_each(
     let (ws, ys): (Vec<&Weight>, Vec<At<'_>>) = rest.into_iter().map(|(&w, &y)| (w, y)).unzip();
     let (ws, ys) = (&ws[..], &ys[..]);
     // The rest of a long prompt's quantized matrices are written out as f16 for the GEMM; a
-    // float matrix among them keeps f32 activations alone.
-    let gemm = |w: &Weight| int8 && !float(&w) && b.has_gemm(w.ty, w.cols, n);
+    // float matrix among them keeps f32 activations alone. So does one larger than `s.wh`:
+    // the output head, which a pass of 129+ logit rows reaches (`eval_quant --batch`).
+    let gemm = |w: &Weight| {
+        int8 && !float(&w) && b.has_gemm(w.ty, w.cols, n) && w.rows * w.cols <= s.wh.len()
+    };
     let (half, rest): (Vec<_>, Vec<_>) = ws.iter().zip(ys).partition(|(w, _)| gemm(w));
     if !half.is_empty() {
         if fed != Fed::Half {

@@ -199,6 +199,16 @@ impl GpuBuf {
 /// A device f16 buffer: what [`Batch::gemm`] multiplies.
 pub struct GpuHalf(CudaSlice<u16>);
 
+impl GpuHalf {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
+}
+
 /// A device u32 buffer: the expert ids [`Batch::moe_topk`] chooses.
 pub struct GpuIds(CudaSlice<u32>);
 
