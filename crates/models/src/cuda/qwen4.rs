@@ -16,6 +16,7 @@ use crate::backend::BackendError;
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
 use crate::model::{Ffn, Model, Weight, expert_strides};
+use rli_core::GgmlType;
 use rli_core::cuda::{
     At, AttnParams, Batch, Blocks, DeltaShape, Gpu, GpuBuf, GpuIds, Graph, Heads, MOE_MAX_EXPERTS,
     RopeArgs,
@@ -456,6 +457,39 @@ pub(super) fn forward(
     }
 }
 
+/// [`mm_each`], with BF16 matrices on the f16 GEMM in long prompt chunks like the quantized
+/// ones. Qwen4's stream mixing and DeltaNet's beta and alpha take it: on the f32 matmul its BF16
+/// matrices were 21% of a 4096-token prompt on an RTX 5090. The indexer's projections don't
+/// (`mm_each`): they pick the blocks sparse attention keeps, which a 512-token check of the
+/// rest can't reach. Models whose weights are all BF16 are a reference and keep f32
+/// activations.
+#[allow(clippy::too_many_arguments)]
+fn mm4(
+    b: &mut Batch<'_>,
+    s: &Scratch,
+    ws: &[&Weight],
+    x: At<'_>,
+    ys: &[At<'_>],
+    n: usize,
+    int8: bool,
+) {
+    let gemm = |w: &Weight| int8 && w.ty == GgmlType::BF16 && b.has_gemm(w.ty, w.cols, n);
+    let (half, rest): (Vec<_>, Vec<_>) = ws.iter().zip(ys).partition(|(w, _)| gemm(w));
+    let mut fed = Fed::No;
+    if !half.is_empty() {
+        b.to_f16(x, n * ws[0].cols, &s.xh);
+        fed = Fed::Half;
+        for &(w, &y) in &half {
+            b.dequant(w.ty, w.rows, w.cols, w.offset, &s.wh);
+            b.gemm(w.rows, w.cols, &s.wh, &s.xh, y, n);
+        }
+    }
+    if !rest.is_empty() {
+        let (ws, ys): (Vec<&Weight>, Vec<At<'_>>) = rest.into_iter().map(|(&w, &y)| (w, y)).unzip();
+        mm_each(b, s, &ws, x, &ys, n, int8, fed);
+    }
+}
+
 /// Mixes the streams of `n` tokens at `x` into one input each, at `s.xb`, and zeroes
 /// `bf.out`; `bf.lo` keeps each stream's output weight.
 #[allow(clippy::too_many_arguments)]
@@ -471,9 +505,9 @@ fn hc_mix(
 ) {
     let (xn, lo, act, g) = (At(&bf.xn, 0), At(&bf.lo, 0), At(&bf.act, 0), At(&bf.g, 0));
     b.rmsnorm_periodic(x, xn, norm, n * q.hc, d, q.hc, eps);
-    mm_each(b, s, &[&mix.down], xn, &[lo], n, int8, Fed::No);
+    mm4(b, s, &[&mix.down], xn, &[lo], n, int8);
     b.hc_silu(lo, act, n, mix.up.cols, mix.down.rows, 1.0 / q.hc as f32);
-    mm_each(b, s, &[&mix.up], act, &[g], n, int8, Fed::No);
+    mm4(b, s, &[&mix.up], act, &[g], n, int8);
     b.hc_merge(xn, g, At(&s.xb, 0), At(&bf.out, 0), n, d, q.hc);
 }
 
@@ -541,7 +575,7 @@ fn run(
                 let ch = 2 * dk * n_k + vd;
                 let (qkvz, qkv, o, ba) = (At(&bf.a, 0), At(&bf.b, 0), At(&bf.c, 0), At(&bf.ba, 0));
                 let (sm, tail) = st.delta[l].as_ref().expect("DeltaNet state");
-                mm_each(b, s, &[&dl.qkvz, &dl.ba], xb, &[qkvz, ba], n, int8, Fed::No);
+                mm4(b, s, &[&dl.qkvz, &dl.ba], xb, &[qkvz, ba], n, int8);
                 b.conv_silu(qkvz, ch + vd, qkv, tail, conv, n, ch, q.conv, 1);
                 let shape = DeltaShape { dk, n_k, n_v, eps };
                 let z = At(&bf.a, ch);
