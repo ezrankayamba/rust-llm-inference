@@ -30,6 +30,64 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// The dot products of 4 rows `w` with 3 vectors `x`, all of one length: `[row][vector]`. Each
+/// loaded value serves 3 or 4 products, where a dot at a time loads two per product.
+#[inline]
+pub fn dot_4x3(w: [&[f32]; 4], x: [&[f32]; 3]) -> [[f32; 3]; 4] {
+    let n = x[0].len();
+    assert!(w.iter().chain(&x).all(|v| v.len() == n));
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; lengths checked above.
+        unsafe { dot_4x3_neon(w, x) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86::has_avx2() {
+            // SAFETY: CPU support verified at runtime; lengths checked above.
+            unsafe { x86::dot_4x3_avx2(w, x) }
+        } else {
+            dot_4x3_scalar(w, x)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        dot_4x3_scalar(w, x)
+    }
+}
+
+pub fn dot_4x3_scalar(w: [&[f32]; 4], x: [&[f32]; 3]) -> [[f32; 3]; 4] {
+    w.map(|w| x.map(|x| dot_scalar(w, x)))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_4x3_neon(w: [&[f32]; 4], x: [&[f32]; 3]) -> [[f32; 3]; 4] {
+    use std::arch::aarch64::*;
+    let n = x[0].len();
+    let k = n / 4 * 4;
+    let mut acc = [[vdupq_n_f32(0.0); 3]; 4];
+    let mut i = 0;
+    while i < k {
+        // SAFETY: i + 4 <= n, the length of every slice.
+        let xv = x.map(|x| unsafe { vld1q_f32(x.as_ptr().add(i)) });
+        for r in 0..4 {
+            let wv = unsafe { vld1q_f32(w[r].as_ptr().add(i)) };
+            for t in 0..3 {
+                acc[r][t] = vfmaq_f32(acc[r][t], wv, xv[t]);
+            }
+        }
+        i += 4;
+    }
+    let mut out = [[0.0; 3]; 4];
+    for r in 0..4 {
+        for t in 0..3 {
+            out[r][t] = vaddvq_f32(acc[r][t]) + dot_scalar(&w[r][k..], &x[t][k..]);
+        }
+    }
+    out
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
@@ -431,6 +489,34 @@ pub(crate) mod x86 {
         _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)))
     }
 
+    /// [`super::dot_4x3`]: 12 sums in registers, 3 vectors and a row's 8 values at a time
+    /// (16 registers in all).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_4x3_avx2(w: [&[f32]; 4], x: [&[f32]; 3]) -> [[f32; 3]; 4] {
+        let n = x[0].len();
+        let k = n / 8 * 8;
+        let mut acc = [[_mm256_setzero_ps(); 3]; 4];
+        let mut i = 0;
+        while i < k {
+            // SAFETY: i + 8 <= n, the length of every slice.
+            let xv = x.map(|x| unsafe { _mm256_loadu_ps(x.as_ptr().add(i)) });
+            for r in 0..4 {
+                let wv = unsafe { _mm256_loadu_ps(w[r].as_ptr().add(i)) };
+                for t in 0..3 {
+                    acc[r][t] = _mm256_fmadd_ps(wv, xv[t], acc[r][t]);
+                }
+            }
+            i += 8;
+        }
+        let mut out = [[0.0; 3]; 4];
+        for r in 0..4 {
+            for t in 0..3 {
+                out[r][t] = hsum(acc[r][t]) + super::dot_scalar(&w[r][k..], &x[t][k..]);
+            }
+        }
+        out
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len();
@@ -584,6 +670,20 @@ pub(crate) mod x86 {
 mod tests {
     use super::*;
     use crate::testutil::Rng;
+
+    #[test]
+    fn dot_4x3_matches_scalar_for_all_tail_lengths() {
+        let mut rng = Rng::new(9);
+        for n in (0..40).chain([256, 1000]) {
+            let v: Vec<Vec<f32>> = (0..7).map(|_| rng.vec(n)).collect();
+            let w = [&v[0][..], &v[1], &v[2], &v[3]];
+            let x = [&v[4][..], &v[5], &v[6]];
+            let (got, want) = (dot_4x3(w, x), dot_4x3_scalar(w, x));
+            for (g, e) in got.iter().flatten().zip(want.iter().flatten()) {
+                assert!((g - e).abs() <= 1e-4 * (1.0 + e.abs()), "n={n}: {g} vs {e}");
+            }
+        }
+    }
 
     #[test]
     fn dot_f16_matches_scalar_for_all_tail_lengths() {

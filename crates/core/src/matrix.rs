@@ -146,8 +146,8 @@ impl<'a> QMatrix<'a> {
             .par_chunks(rb * ROWS_PER_TASK)
             .enumerate()
             .for_each_init(
-                || vec![0.0f32; ROWS_PER_TASK * n],
-                |buf, (task, rows_data)| {
+                || (vec![0.0f32; ROWS_PER_TASK * n], Vec::new()),
+                |(buf, wbuf), (task, rows_data)| {
                     let n_rows = rows_data.len() / rb;
                     let out = &mut buf[..n_rows * n];
                     // The whole block on the i8mm matrix instructions when the CPU has them.
@@ -166,19 +166,32 @@ impl<'a> QMatrix<'a> {
                             }
                         }
                     } else if ty == GgmlType::BF16 {
-                        // Each row converted once for all the tokens, not once per token (18% of
-                        // Qwen4-35B-A3B's CPU prompt layers on an M4); summed in `dot_row`'s
-                        // 64-value chunks, so the values are the same.
-                        let mut w = vec![0f32; cols];
-                        for (o, row) in out.chunks_exact_mut(n).zip(rows_data.chunks_exact(rb)) {
-                            dequantize_row(ty, row, &mut w);
-                            for (t, v) in o.iter_mut().enumerate() {
-                                let x = &xs[t * cols..(t + 1) * cols];
-                                *v = w
-                                    .chunks(64)
-                                    .zip(x.chunks(64))
-                                    .map(|(a, b)| simd::dot(a, b))
-                                    .sum();
+                        // The task's rows converted once, then 4 rows against 3 tokens at a time,
+                        // the rows staying in cache while the tokens pass: a dot at a time loaded
+                        // two values per product (20% of Qwen4-35B-A3B's CPU prompts on an M4).
+                        wbuf.resize(n_rows * cols, 0.0);
+                        for (w, row) in wbuf.chunks_exact_mut(cols).zip(rows_data.chunks_exact(rb))
+                        {
+                            dequantize_row(ty, row, w);
+                        }
+                        let w = |r: usize| &wbuf[r * cols..(r + 1) * cols];
+                        let x = |t: usize| &xs[t * cols..(t + 1) * cols];
+                        let (r4, t3) = (n_rows / 4 * 4, n / 3 * 3);
+                        for t in (0..t3).step_by(3) {
+                            for r in (0..r4).step_by(4) {
+                                let d = simd::dot_4x3(
+                                    [w(r), w(r + 1), w(r + 2), w(r + 3)],
+                                    [x(t), x(t + 1), x(t + 2)],
+                                );
+                                for (i, d) in d.iter().enumerate() {
+                                    out[(r + i) * n + t..][..3].copy_from_slice(d);
+                                }
+                            }
+                        }
+                        for r in 0..n_rows {
+                            let from = if r < r4 { t3 } else { 0 };
+                            for t in from..n {
+                                out[r * n + t] = simd::dot(w(r), x(t));
                             }
                         }
                     } else {
@@ -322,6 +335,33 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// BF16 takes 4 rows against 3 tokens at a time; 37 rows, 5 tokens and 257 columns leave
+    /// rows, tokens and values over for the edges.
+    #[test]
+    fn bf16_matmul_matches_per_token_matvec() {
+        let mut rng = Rng::new(6);
+        let (rows, cols, n) = (37, 257, 5);
+        let data: Vec<u8> = rng
+            .vec(rows * cols)
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let m = QMatrix::new(GgmlType::BF16, rows, cols, &data);
+        let xs = rng.vec(n * cols);
+        let mut ys = vec![0.0; n * rows];
+        m.matmul_with(&xs, &mut ys, n, false);
+        for t in 0..n {
+            let mut y = vec![0.0; rows];
+            m.matvec(&xs[t * cols..(t + 1) * cols], &mut y);
+            for (g, w) in ys[t * rows..(t + 1) * rows].iter().zip(&y) {
+                assert!(
+                    (g - w).abs() <= 1e-5 * (1.0 + w.abs()),
+                    "token {t}: {g} vs {w}"
+                );
             }
         }
     }
