@@ -17,9 +17,22 @@ token's launches stay alike. `bench --pp 0 --tg 128 --gpu-layers 999`, tok/s:
 | tg128 | 89.3, 90.1 | 156.0, 156.2 |
 | tg128 at depth 4096 | 79.5, 80.5 (5d) | 130.2 ± 7.3 |
 
-llama.cpp 74e7f44 in the 5d runs: tg128 191.8-196.0, at depth 4096 188.2-191.7. Token by token,
-`dump_logits --precise` on ~450 tokens is bit-identical to the pass without the graph. (The run
-against llama.cpp with GPU telemetry was cut off when the PC dropped off the network.)
+Token by token, `dump_logits --precise` on ~450 tokens is bit-identical to the pass without the
+graph. Against llama.cpp 74e7f44 (`q4bench.py`'s decode rows: alternated, 30 s rests, nvidia-smi
+every 100 ms, median of the samples at 50%+ utilisation, peak VRAM over idle):
+
+| | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
+|---|---:|---|---:|---|---:|
+| tg128 r0 | 156.1 ± 0.3 | 2925 MHz, 91%, 306 W, 40 C | 183.8 ± 2.5 | 2400 MHz, 2%, 57 W, 35 C | 0.849 |
+| tg128 r1 | 155.4 ± 0.2 | 2925 MHz, 75%, 194 W, 40 C | 180.7 ± 11.0 | 2400 MHz, 94%, 57 W, 36 C | 0.860 |
+| d4096 r0 | 131.0 ± 1.6 | 2445 MHz, 93%, 89 W, 45 C | 179.3 ± 0.5 | 2422 MHz, 79%, 61 W, 42 C | 0.731 |
+| d4096 r1 | 131.9 ± 1.7 | 2898 MHz, 93%, 394 W, 52 C | 178.1 ± 0.7 | 2400 MHz, 94%, 58 W, 45 C | 0.741 |
+
+Peak VRAM: rli 19.90 GB (20.49 at depth 4096), llama.cpp 19.82. llama.cpp ran 5-7% below its
+5d numbers (tg128 191.8-196.0, depth 4096 188.2-191.7), and its telemetry reads 57-61 W at up to
+94% utilisation where 5d read ~316 W, so this run's GPU state is suspect: Ollama was also running
+on the PC this time. Against the 5d llama.cpp numbers the ratios are 0.80 (tg128) and 0.69
+(depth 4096).
 
 ## 2026-12-06: an int8 matvec for Q8_0 (RTX 5090, Qwen4-35B-A3B; dropped)
 
