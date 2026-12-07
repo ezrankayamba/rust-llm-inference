@@ -535,13 +535,11 @@ impl Gpu {
                     mmk_id.push((t, tt, module.load_function(&n).map_err(err(&n))?));
                 }
             }
-            for tt in MMK_TOKENS {
-                let n = format!("mmk_nvfp4_t{tt}");
-                mmk.push((
-                    GgmlType::NVFP4,
-                    tt,
-                    module.load_function(&n).map_err(err(&n))?,
-                ));
+            for (t, name) in [(GgmlType::NVFP4, "nvfp4"), (GgmlType::Q8_0, "q8_0")] {
+                for tt in MMK_TOKENS {
+                    let n = format!("mmk_{name}_t{tt}");
+                    mmk.push((t, tt, module.load_function(&n).map_err(err(&n))?));
+                }
             }
             // Fused attention for prompt chunks; RLI_CUDA_FLASH=0 keeps the three kernels.
             if std::env::var("RLI_CUDA_FLASH").as_deref() != Ok("0") {
@@ -1448,8 +1446,14 @@ pub struct Batch<'a> {
 impl<'a> Batch<'a> {
     /// Whether [`Batch::matmul_q`] takes the matrix over `n_tok` tokens: [`Gpu::has_int8`],
     /// and for NVFP4 from [`MMQ_MIN_TOKENS`] only on the lean kernels, its one int8 matmul.
+    /// Q8_0 has only the lean matmul (`mmk_q8_0_*`, a step a row's 4 blocks): its f16 GEMM
+    /// wrote each matrix out every chunk (`dequant` 10% of a Qwen4 prompt on an RTX 5090), and
+    /// an int8 matvec was slower than the f32 one in decode.
     pub fn has_int8(&self, ty: GgmlType, cols: usize, offset: usize, n_tok: usize) -> bool {
         let lean = || self.gpu.mmk.iter().any(|(t, ..)| *t == ty);
+        if ty == GgmlType::Q8_0 {
+            return n_tok >= MMQ_MIN_TOKENS && cols.is_multiple_of(128) && lean();
+        }
         self.gpu.has_int8(ty, cols, offset)
             && (ty != GgmlType::NVFP4 || n_tok < MMQ_MIN_TOKENS || lean())
     }
@@ -1589,10 +1593,12 @@ impl<'a> Batch<'a> {
 
     /// Whether [`Batch::gemm`] takes `n_tok` tokens over a matrix of `ty` and `cols` columns:
     /// it pays for writing the matrix out as f16 from [`GEMM_MIN_TOKENS`]. Not for the types
-    /// of the lean int8 kernels, where the GPU has them (see `MATMUL_MMK`); the others (Q5_0,
-    /// Q8_0) ran in f32 there before, 6x slower over a 512-token chunk.
+    /// of the lean int8 kernels, where the GPU has them (see `MATMUL_MMK`) and they take the
+    /// matrix; the others (Q5_0) ran in f32 there before, 6x slower over a 512-token chunk.
     pub fn has_gemm(&self, ty: GgmlType, cols: usize, n_tok: usize) -> bool {
-        !self.gpu.mmk.iter().any(|(t, ..)| *t == ty) && self.gemm_fits(cols, n_tok)
+        let lean = self.gpu.mmk.iter().any(|(t, ..)| *t == ty)
+            && (ty != GgmlType::Q8_0 || cols.is_multiple_of(128));
+        !lean && self.gemm_fits(cols, n_tok)
     }
 
     fn gemm_fits(&self, cols: usize, n_tok: usize) -> bool {
@@ -3898,9 +3904,14 @@ mod tests {
         }
     }
 
+    /// Q8_0 has only the lean matmul, so it takes the sizes of 8+ tokens, where the GPU has it.
     #[test]
     fn matmul_q_matches_f32_matmul() {
-        let types = [(GgmlType::Q4_K, &[0, 2][..]), (GgmlType::Q6_K, &[208][..])];
+        let types = [
+            (GgmlType::Q4_K, &[0, 2][..]),
+            (GgmlType::Q6_K, &[208][..]),
+            (GgmlType::Q8_0, &[0][..]),
+        ];
         for ((rows, cols, n), (ty, scales_at)) in [
             (200, 512, 137),
             (203, 1280, 1),
@@ -3934,6 +3945,10 @@ mod tests {
                 .collect();
 
             let gpu = Gpu::new(&w, &[(0, w.len())]).expect("CUDA device");
+            let lean = gpu.mmk.iter().any(|(t, ..)| *t == ty);
+            if ty == GgmlType::Q8_0 && (n < MMQ_MIN_TOKENS || !lean) {
+                continue;
+            }
             let (xb, xq) = (gpu.upload(&x), gpu.alloc_q(n * cols));
             let (y_f32, y_q) = (gpu.alloc(n * rows), gpu.alloc(n * rows));
             let mut b = gpu.batch();

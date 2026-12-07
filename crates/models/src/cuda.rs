@@ -250,6 +250,14 @@ fn wants_q(b: &Batch<'_>, ws: &[&Weight], n: usize, int8: bool) -> bool {
     int8 && ws.iter().any(|w| b.has_int8(w.ty, w.cols, w.offset, n))
 }
 
+/// [`wants_q`] for stacks of matrices (experts, latent attention's heads), which run on the
+/// int8 id kernels: Q8_0 has only the lean matmul of one matrix ([`Batch::has_int8`]).
+fn wants_q_stacked(b: &Batch<'_>, ws: &[&Weight], n: usize, int8: bool) -> bool {
+    int8 && ws
+        .iter()
+        .any(|w| w.ty != GgmlType::Q8_0 && b.has_int8(w.ty, w.cols, w.offset, n))
+}
+
 /// What the kernel that produced a matmul's input wrote besides the f32: nothing, the int8
 /// activations in `Scratch::xq`, or f16 in `Scratch::xh`. Whatever is missing, the matmul
 /// makes with a launch of its own.
@@ -554,7 +562,7 @@ fn moe(
         && int8
         && b.has_gemm_id(d.ty, d.cols, d.offset, down_stride)
         && !(grouped && lean(b, d, down_stride));
-    if (grouped || down_half) && wants_q(b, &[&e.gate, &e.up, &e.down], n, int8) {
+    if (grouped || down_half) && wants_q_stacked(b, &[&e.gate, &e.up, &e.down], n, int8) {
         b.moe_group(ids, &s.perm, &s.starts, n * k, ne);
     }
     let groups = (&s.perm, &s.starts);
@@ -562,7 +570,7 @@ fn moe(
         grouped && int8 && b.has_gemm_id(m.ty, m.cols, m.offset, stride) && !lean(b, m, stride)
     };
     let halves = [half(b, &e.gate, gate_stride), half(b, &e.up, up_stride)];
-    if halves != [true; 2] && fed != Fed::Q && wants_q(b, &[&e.gate, &e.up], n, int8) {
+    if halves != [true; 2] && fed != Fed::Q && wants_q_stacked(b, &[&e.gate, &e.up], n, int8) {
         b.quantize(xb, n * n_embd, &s.xq);
     }
     if halves != [false; 2] && fed != Fed::Half {
@@ -571,16 +579,16 @@ fn moe(
     let paired = n < MMQ_MIN_TOKENS
         && e.gate.ty == e.up.ty
         && gate_stride == up_stride
-        && wants_q(b, &[&e.gate, &e.up], n, int8);
+        && wants_q_stacked(b, &[&e.gate, &e.up], n, int8);
     let stacks = [(&e.gate, gate_stride, gate), (&e.up, up_stride, up)];
     for (m, stride, out) in &stacks[..2 - paired as usize] {
         let (m, stride, out) = (*m, *stride, *out);
         let (ty, at) = (m.ty, m.offset);
         if half(b, m, stride) {
             b.gemm_id(ty, ff, n_embd, at, stride, ne, groups, &s.xh, k, out, n * k);
-        } else if grouped && wants_q(b, &[m], n, int8) {
+        } else if grouped && wants_q_stacked(b, &[m], n, int8) {
             b.matmul_q_id(ty, ff, n_embd, at, stride, ne, groups, &s.xq, k, out, n * k);
-        } else if wants_q(b, &[m], n, int8) {
+        } else if wants_q_stacked(b, &[m], n, int8) {
             let xq = &s.xq;
             let second = paired.then_some((e.up.offset, up));
             b.matvec_q_id(
@@ -634,7 +642,7 @@ fn moe(
             tmp,
             n * k,
         );
-    } else if wants_q(b, &[d], n, int8) {
+    } else if wants_q_stacked(b, &[d], n, int8) {
         b.swiglu(gate, up, n * k * ff, Some(&s.xq), None);
         let xq = &s.xq;
         if grouped {
@@ -914,7 +922,7 @@ impl Cuda {
             let n = (nh, stride);
             b.matmul_f32_add_heads(rows, cols, w.offset, n, (hx, m * cols), (hy, m * rows), m);
             b.copy_heads(hy, by_head(rows), dst, to, m, nh, rows);
-        } else if wants_q(b, &[w], m, int8) && w.ty != GgmlType::NVFP4 {
+        } else if wants_q_stacked(b, &[w], m, int8) && w.ty != GgmlType::NVFP4 {
             b.copy_heads(src, from, hx, by_token(cols), m, nh, cols);
             b.quantize(hx, m * nh * cols, &s.xq);
             let (pairs, groups) = (m * nh, (&s.hperm, &s.hstart));
@@ -1115,7 +1123,7 @@ impl Cuda {
                         };
                         match g.expert_strides {
                             Some([gs, us, _]) if half(&e.gate, gs) && half(&e.up, us) => Fed::Half,
-                            Some(_) if wants_q(b, &[&e.gate, &e.up], n, int8) => Fed::Q,
+                            Some(_) if wants_q_stacked(b, &[&e.gate, &e.up], n, int8) => Fed::Q,
                             _ => Fed::No,
                         }
                     }

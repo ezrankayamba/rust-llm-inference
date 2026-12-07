@@ -270,7 +270,9 @@ fn batched_prefill_matches_per_token_qwen2moe_with_shared_expert() {
 /// With every layer offloaded, `precise` changes the KV cache type (decode and batched
 /// attention both read it) and turns off the half-precision prompt matmuls: CUDA's f16 GEMM
 /// for long prompts and Metal's half tiles, which round activations and weights to f16.
-/// Batched and per-token logits differed by 0.0017 on CUDA and 0.0046 on Metal here.
+/// Batched and per-token logits differed by 0.0017 on CUDA and 0.0046 on Metal here. On CUDA
+/// the Q8_0 matrices of a batch now take int8 activations (the lean matmul, where the GPU has
+/// it), which moved the prompt logits 0.029-0.046 from f32, so the bound there is wider.
 #[test]
 fn f16_kv_cache_stays_close_to_f32() {
     f16_kv_close_to_f32(4, 2);
@@ -298,20 +300,19 @@ fn f16_kv_close_to_f32(heads: usize, kv_heads: usize) {
         run(&f16_model, &prompt, false),
         run(&f16_model, &prompt, true),
     );
-    for (what, a, b, tol) in [
-        ("f16 vs f32 prompt logits", &f16_bat.0, &f32_kv.0, 1e-2),
-        ("f16 vs f32 next-token logits", &f16_bat.1, &f32_kv.1, 1e-2),
+    let tol = if cfg!(feature = "cuda") { 0.1 } else { 1e-2 };
+    for (what, a, b) in [
+        ("f16 vs f32 prompt logits", &f16_bat.0, &f32_kv.0),
+        ("f16 vs f32 next-token logits", &f16_bat.1, &f32_kv.1),
         (
             "f16 batched vs per-token prompt logits",
             &f16_bat.0,
             &f16_seq.0,
-            1e-2,
         ),
         (
             "f16 batched vs per-token next-token logits",
             &f16_bat.1,
             &f16_seq.1,
-            1e-2,
         ),
     ] {
         let d = max_diff(a, b);

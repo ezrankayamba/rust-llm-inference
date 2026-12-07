@@ -1492,13 +1492,28 @@ __device__ inline void ldm2s(uint a, int* b) {
             q[i] = *(const U128*)(sb + 16 + 64 * ((KH) % 2) + 16 * gj);                        \
             h[i] = *(const U128*)sb;                                                           \
         }
-#define MMK_READ_X(KH, T)                                                                      \
+// Q8_0: lane gj of a row takes block gj of the step, 2 bytes of scale and 32 int8 weights at
+// an even address, as 8 words in q and h and the scale in d8.
+#define MMK8_READ_W(KH)                                                                        \
+        _Pragma("unroll")                                                                      \
+        for (uint i = 0; i < 2; i++) {                                                         \
+            const uchar* bk = rp[i] + (ulong)(KH) * 136 + 34 * gj;                             \
+            d8[i] = u16(bk);                                                                   \
+            _Pragma("unroll")                                                                  \
+            for (uint j = 0; j < 4; j++) {                                                     \
+                q[i].v[j] = u32e(bk + 2 + 4 * j);                                              \
+                h[i].v[j] = u32e(bk + 18 + 4 * j);                                             \
+            }                                                                                  \
+        }
+#define MMK_READ_X(KH, T, Q8)                                                                  \
         _Pragma("unroll")                                                                      \
         for (uint p = 0; p < T / 32; p++) {                                                    \
             xv[p] = *(const U128*)(xp[p] + (KH) * 32);                                         \
             dv[p] = *(const F128*)(dp[p] + (KH) * 4);                                          \
-            s0[p] = *(const F128*)(sp[p] + (KH) * 8);                                          \
-            s1[p] = *(const F128*)(sp[p] + (KH) * 8 + 4);                                      \
+            if (!Q8) {                                                                         \
+                s0[p] = *(const F128*)(sp[p] + (KH) * 8);                                      \
+                s1[p] = *(const F128*)(sp[p] + (KH) * 8 + 4);                                  \
+            }                                                                                  \
         }
 // AHEAD: 1 reads a step's weights and tokens before the step before it multiplies, 2 only
 // its weights (the 128-token block has no registers left for the tokens: 14336x4096 by 512
@@ -1519,7 +1534,7 @@ __device__ inline void ldm2s(uint a, int* b) {
     const uint* xq, const float* xd, const float* xs, uint x_div, float* y, ulong y_off,       \
     uint rows, uint cols, uint row_bytes
 #define MMK_PRE_ID uint n_tok = 0;
-#define MATMUL_MMK(NAME, SIG, PRE, ID, T, NTX, AHEAD)                                          \
+#define MATMUL_MMK(NAME, SIG, PRE, ID, T, NTX, AHEAD, Q8)                                      \
 extern "C" __global__ void NAME(SIG) {                                                         \
     PRE                                                                                        \
     __shared__ uint wq[128 * MK_S];                                                            \
@@ -1568,19 +1583,31 @@ extern "C" __global__ void NAME(SIG) {                                          
         _Pragma("unroll")                                                                      \
         for (uint j = 0; j < T / 2; j++) acc[j] = 0;                                           \
         U128 q[2], h[2], xv[T / 32];                                                           \
+        uint d8[2];                                                                            \
         F128 dv[T / 32], s0[T / 32], s1[T / 32];                                               \
-        MMK_READ_W(k0)                                                                         \
+        if (Q8) {                                                                              \
+            MMK8_READ_W(k0)                                                                    \
+        } else {                                                                               \
+            MMK_READ_W(k0)                                                                     \
+        }                                                                                      \
         if (AHEAD == 1) {                                                                      \
-            MMK_READ_X(k0, T)                                                                  \
+            MMK_READ_X(k0, T, Q8)                                                              \
         }                                                                                      \
         for (uint kh = k0; kh < k1; kh++) {                                                    \
             uint hf = kh % 2;                                                                  \
             if (AHEAD != 1) {                                                                  \
-                MMK_READ_X(kh, T)                                                              \
+                MMK_READ_X(kh, T, Q8)                                                          \
             }                                                                                  \
             _Pragma("unroll")                                                                  \
             for (uint i = 0; i < 2; i++) {                                                     \
                 uint r = 16 * warp + 8 * i + gi;                                               \
+                if (Q8) {                                                                      \
+                    uint* wr = wq + r * MK_S + 8 * gj;                                         \
+                    *(U128*)wr = q[i];                                                         \
+                    *(U128*)(wr + 4) = h[i];                                                   \
+                    ws[r * 4 + gj] = h2f(d8[i]);                                               \
+                    continue;                                                                  \
+                }                                                                              \
                 U128 lo, hi;                                                                   \
                 _Pragma("unroll")                                                              \
                 for (uint j = 0; j < 4; j++) {                                                 \
@@ -1602,22 +1629,28 @@ extern "C" __global__ void NAME(SIG) {                                          
             _Pragma("unroll")                                                                  \
             for (uint p = 0; p < T / 32; p++) {                                                \
                 uint t = warp * (T / 8) + 4 * p + lane / 8;                                    \
-                F128 sm;                                                                       \
-                _Pragma("unroll")                                                              \
-                for (uint j = 0; j < 4; j++)                                                   \
-                    sm.v[j] = (j < 2 ? s0[p] : s1[p]).v[2 * (j % 2)] +                         \
-                              (j < 2 ? s0[p] : s1[p]).v[2 * (j % 2) + 1];                      \
                 *(U128*)(tq + t * MK_S + 4 * (lane % 8)) = xv[p];                              \
                 *(F128*)(td + t * 4) = dv[p];                                                  \
-                *(F128*)(ts + t * 4) = sm;                                                     \
+                if (!Q8) {                                                                     \
+                    F128 sm;                                                                   \
+                    _Pragma("unroll")                                                          \
+                    for (uint j = 0; j < 4; j++)                                               \
+                        sm.v[j] = (j < 2 ? s0[p] : s1[p]).v[2 * (j % 2)] +                     \
+                                  (j < 2 ? s0[p] : s1[p]).v[2 * (j % 2) + 1];                  \
+                    *(F128*)(ts + t * 4) = sm;                                                 \
+                }                                                                              \
             }                                                                                  \
             __syncthreads();                                                                   \
             /* The next step's reads are issued before this one's products: a block is alone   \
                on its multiprocessor, with nothing else to run while it waits on memory. */    \
             if (kh + 1 < k1) {                                                                 \
-                MMK_READ_W(kh + 1)                                                             \
+                if (Q8) {                                                                      \
+                    MMK8_READ_W(kh + 1)                                                        \
+                } else {                                                                       \
+                    MMK_READ_W(kh + 1)                                                         \
+                }                                                                              \
                 if (AHEAD == 1) {                                                              \
-                    MMK_READ_X(kh + 1, T)                                                      \
+                    MMK_READ_X(kh + 1, T, Q8)                                                  \
                 }                                                                              \
             }                                                                                  \
             /* A warp takes NTX groups of 16 rows against the same tokens, so one load of the  \
@@ -1634,8 +1667,10 @@ extern "C" __global__ void NAME(SIG) {                                          
                 for (uint g = 0; g < 4; g++) ldm4(am + 8 * g, a[n][g]);                        \
                 sa[n] = *(const F128*)(ws + (r + gi) * 4);                                     \
                 sb[n] = *(const F128*)(ws + (r + gi + 8) * 4);                                 \
-                ma[n] = *(const F128*)(wm + (r + gi) * 4);                                     \
-                mb[n] = *(const F128*)(wm + (r + gi + 8) * 4);                                 \
+                if (!Q8) {                                                                     \
+                    ma[n] = *(const F128*)(wm + (r + gi) * 4);                                 \
+                    mb[n] = *(const F128*)(wm + (r + gi + 8) * 4);                             \
+                }                                                                              \
             }                                                                                  \
             /* This lane's row of the token tile, as a shared address: the rest are constant   \
                offsets from it. */                                                             \
@@ -1645,7 +1680,11 @@ extern "C" __global__ void NAME(SIG) {                                          
                 uint tb = 8 * NTX * o + tw, ta = tb + 2 * gj;                                  \
                 if (tb > last) continue;                                                       \
                 F128 d0 = *(const F128*)(td + ta * 4), d1 = *(const F128*)(td + ta * 4 + 4);   \
-                F128 e0 = *(const F128*)(ts + ta * 4), e1 = *(const F128*)(ts + ta * 4 + 4);   \
+                F128 e0, e1;                                                                   \
+                if (!Q8) {                                                                     \
+                    e0 = *(const F128*)(ts + ta * 4);                                          \
+                    e1 = *(const F128*)(ts + ta * 4 + 4);                                      \
+                }                                                                              \
                 int b[4][2];                                                                   \
                 _Pragma("unroll")                                                              \
                 for (uint g = 0; g < 4; g++)                                                   \
@@ -1667,10 +1706,12 @@ extern "C" __global__ void NAME(SIG) {                                          
                         ac[1] = fmaf(sa[n].v[g] * d1.v[g], (float)c[g][1], ac[1]);             \
                         ac[2] = fmaf(sb[n].v[g] * d0.v[g], (float)c[g][2], ac[2]);             \
                         ac[3] = fmaf(sb[n].v[g] * d1.v[g], (float)c[g][3], ac[3]);             \
-                        ac[0] = fmaf(-ma[n].v[g], e0.v[g], ac[0]);                             \
-                        ac[1] = fmaf(-ma[n].v[g], e1.v[g], ac[1]);                             \
-                        ac[2] = fmaf(-mb[n].v[g], e0.v[g], ac[2]);                             \
-                        ac[3] = fmaf(-mb[n].v[g], e1.v[g], ac[3]);                             \
+                        if (!Q8) {                                                             \
+                            ac[0] = fmaf(-ma[n].v[g], e0.v[g], ac[0]);                         \
+                            ac[1] = fmaf(-ma[n].v[g], e1.v[g], ac[1]);                         \
+                            ac[2] = fmaf(-mb[n].v[g], e0.v[g], ac[2]);                         \
+                            ac[3] = fmaf(-mb[n].v[g], e1.v[g], ac[3]);                         \
+                        }                                                                      \
                     }                                                                          \
                 }                                                                              \
             }                                                                                  \
@@ -1688,11 +1729,16 @@ extern "C" __global__ void NAME(SIG) {                                          
     }                                                                                          \
 }
 
-MATMUL_MMK(mmk_q4_k_t32, MMK_SIG, MMK_PRE, 0, 32, 1, 1)
-MATMUL_MMK(mmk_q4_k_t64, MMK_SIG, MMK_PRE, 0, 64, 2, 1)
-MATMUL_MMK(mmk_q4_k_t128, MMK_SIG, MMK_PRE, 0, 128, 2, 2)
-MATMUL_MMK(mmk_q4_k_id32, MMK_SIG_ID, MMK_PRE_ID, 1, 32, 1, 1)
-MATMUL_MMK(mmk_q4_k_id64, MMK_SIG_ID, MMK_PRE_ID, 1, 64, 2, 1)
+MATMUL_MMK(mmk_q4_k_t32, MMK_SIG, MMK_PRE, 0, 32, 1, 1, 0)
+MATMUL_MMK(mmk_q4_k_t64, MMK_SIG, MMK_PRE, 0, 64, 2, 1, 0)
+MATMUL_MMK(mmk_q4_k_t128, MMK_SIG, MMK_PRE, 0, 128, 2, 2, 0)
+MATMUL_MMK(mmk_q4_k_id32, MMK_SIG_ID, MMK_PRE_ID, 1, 32, 1, 1, 0)
+MATMUL_MMK(mmk_q4_k_id64, MMK_SIG_ID, MMK_PRE_ID, 1, 64, 2, 1, 0)
+// Q8_0 (Q8 1): the weights are int8 already, a scale per 32 as the activations have, and no
+// offsets; a step is a row's 4 blocks.
+MATMUL_MMK(mmk_q8_0_t32, MMK_SIG, MMK_PRE, 0, 32, 1, 1, 1)
+MATMUL_MMK(mmk_q8_0_t64, MMK_SIG, MMK_PRE, 0, 64, 2, 1, 1)
+MATMUL_MMK(mmk_q8_0_t128, MMK_SIG, MMK_PRE, 0, 128, 2, 2, 1)
 
 // The same for Q6_K: 16 columns a scale, so twice the multiplies, and no offsets. Its rows
 // lie at even addresses only, so a quant word is read as two halves. A lane reads a word of
