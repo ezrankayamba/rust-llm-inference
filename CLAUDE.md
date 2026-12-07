@@ -285,7 +285,11 @@ Design points that span files:
   values a block in grid z); the f32 tiles stop at 128. Qwen4's sparse attention over a chunk
   is these products over every position with `attn_softmax` giving the positions outside a
   token's kept blocks no weight (pp4096 2008 -> 4230 tok/s); one sparse query takes
-  `attention_part` with the kept blocks as its positions.
+  `attention_part` with the kept blocks as its positions. Its DeltaNet layers' prompt chunks
+  run on bf16 tensor cores where the lean kernels do (`delta_mma`, llama.cpp's `gdn_single`
+  schedule: a block per value head and 32 state columns, the state in accumulators, 16 tokens a
+  step, each product three `mma` over a bf16 split into high and rest; 302 -> ~99 us a layer
+  at pp512, +11%; `RLI_CUDA_DELTA_MMA=0` keeps `delta_prep` + `delta_chunks`).
   Where the lean kernels run (capability 12+), head sizes 64 and 128 take one fused kernel
   instead (`attn_flash_*`, the lean compile; `RLI_CUDA_FLASH=0` keeps the three): a warp owns
   16 query rows, holds their queries in registers and steps through 32 positions at a time

@@ -3,6 +3,56 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: shared gate, DeltaNet and router on tensor cores (RTX 5090)
+
+Nsight put a 512-token pass at 58.1 ms against llama.cpp's 43.5, both GPUs 98-99% busy, so the
+gap was kernels: `delta_chunks` 302 us a layer (llama.cpp's `gdn_single` 99), the shared
+expert's F32 gate on the warp-per-row matmul 109 us a layer, the F32 router on the tiled f32
+matmul 54 (llama.cpp's on tensor cores about 8.5). Three changes, each on top of the last:
+
+1. The shared expert's F32 gate takes the tiled f32 matmul, as the router did, its sums zeroed
+   in the launch that writes the router's input as f16.
+2. `delta_mma`: DeltaNet's prompt chunks on bf16 tensor cores, llama.cpp's schedule. A block of
+   8 warps per value head and 32 state columns holds its part of the state in the warps'
+   accumulators and takes 16 tokens a step; products split each operand into a bf16 and the
+   bf16 of the rest (three `mma` each, close to f32), the triangular solve in f32. Head size 128,
+   with the lean kernels; `RLI_CUDA_DELTA_MMA=0` keeps `delta_prep` + `delta_chunks`.
+3. From `GEMM_MIN_TOKENS` an F32 router is written out as f16 and runs on the f16 GEMM.
+
+`bench --gpu-layers 999 --tg 0`, tok/s, each step against the one before, alternating over
+2 rounds (50 x pp512, 10 x pp4096; `chunked_delta_net_matches_token_by_token` and the CUDA
+tests pass at each step):
+
+| | pp512 before | after | pp4096 before | after |
+|---|---:|---:|---:|---:|
+| 1 | 7846, 7824 | 8349, 8347 | 7117, 7087 | 7502, 7506 |
+| 2 | 8470, 8374 | 9388, 9337 | 7496, 7502 | 8324, 8368 |
+| 3 | 9398, 9367 | 9571, 9572 | 8365, 8369 | 8488, 8500 |
+
+Step 3's accuracy: last-token logits of three 600-900 token prompts against `--precise`, KL
+0.020 / 0.00003 / 0.038 before and 0.037 / 0.00001 / 0.027 after, top-1 unchanged in all.
+Tried and dropped: 32 pairs a block for the experts' lean matmul (`mmk_q4_k_id32` where the
+64-pair block runs): pp512 8325, 8360 -> 8049, 8103; pp4096 7468, 7485 -> 7159, 7181.
+
+Against llama.cpp 74e7f44 (`q4bench5.py`: each engine warms up on the same test right before
+its timed run, alternated, 30 s rests, nvidia-smi every 100 ms):
+
+| | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
+|---|---:|---|---:|---|---:|
+| pp512 r0 | 9571 ± 331 | 2895 MHz, 88%, 436 W, 45 C | 7653 ± 2490 | 2895 MHz, 86%, 245 W, 47 C | 1.251 |
+| pp512 r1 | 9592 ± 158 | 2895 MHz, 88%, 444 W, 49 C | 7817 ± 2418 | 2895 MHz, 87%, 249 W, 48 C | 1.227 |
+| pp512 r2 | 9581 ± 139 | 2895 MHz, 88%, 445 W, 50 C | 7753 ± 2412 | 2895 MHz, 86%, 354 W, 52 C | 1.236 |
+| pp4096 r0 | 8495 ± 42 | 2895 MHz, 91%, 427 W, 52 C | 6704 ± 1616 | 2887 MHz, 73%, 241 W, 51 C | 1.267 |
+| pp4096 r1 | 8472 ± 51 | 2887 MHz, 89%, 428 W, 55 C | 6036 ± 1272 | 2887 MHz, 71%, 334 W, 53 C | 1.404 |
+| pp4096 r2 | 8392 ± 44 | 2880 MHz, 84%, 429 W, 56 C | 7549 ± 1667 | 2872 MHz, 85%, 451 W, 56 C | 1.112 |
+
+llama.cpp's spread is not noise. Its repetitions (`samples_ts`, after a warm-up) run at
+10035-10324 tok/s for the first 50 of 100 at pp512, then drop to ~6500 and sink to ~5850 (and
+1272-4449 now and then); at pp4096 9110-9403 for 10 of 20, then 5242-6060. Ours stay within
+the spread above. Against its fast phase, pp512 is 0.94 and pp4096 0.91 (were ~0.78 and ~1.0
+against the averages of colder runs). Peak VRAM: rli 20.34-20.63 GB, llama.cpp 20.53-20.61.
+tg128 (same build, `q4bench3.py`) 192.8-193.5 against 189.5-193.4: level, as before.
+
 ## 2026-12-07: Qwen4-35B-A3B decode on CUDA: wide matvecs, DeltaNet and top-k kernels (RTX 5090)
 
 Nsight (`--cuda-graph-trace=node`, 128 tokens each) put a decoded token at 6.91 ms against
