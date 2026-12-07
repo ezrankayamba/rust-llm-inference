@@ -3,6 +3,28 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: flash attention at head size 256 with the sparse mask (RTX 5090)
+
+At pp4096 (nsys, kernel time per 512-token chunk over the 8 chunks), attention took 5626 us
+against llama.cpp's 1150: head size 256 had no flash kernel, so each layer wrote every score
+over the context, masked the blocks the indexer dropped in `attn_softmax`, and read them
+back. `attn_flash_256` does it in one kernel (`attn_flash`'s steps, 128 of the 256 values a
+block, the kept-block bits of its 8 tokens in shared memory). Against main (b13ea45 / 0d65c66),
+two rounds each:
+
+| | main | this |
+|---|---:|---:|
+| Qwen4 pp512 | 10111.3, 10250.0 | 10247.6, 10253.4 |
+| Qwen4 pp4096 | 8691.2, 8788.5 | 9190.4, 9214.3 |
+| Mistral-7B pp512 | 13927.6, 14083.8 | 13996.7, 14105.9 |
+| Mistral-7B pp2048 | 13282.8, 13325.7 | 13342.3, 13388.1 |
+| Llama-3.2-1B pp512 | 64426.2, 66902.1 | 64907.5, 66891.7 |
+| Llama-3.2-1B pp2048 | 68263.9, 70223.5 | 68774.8, 70379.5 |
+
+Qwen4 pp4096 +5.2% (a first run: 8860.7, 8872.4 -> 9365.5, 9284.4), the rest level. With
+`attn_flash` made a template for both, Llama-3.2-1B pp2048 was 3.5% and 5.1% slower
+(68308 -> 65947, 71450 -> 67806): the head-256 kernel is kept apart.
+
 ## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: one embedding row per token to the GPU (RTX 5090)
 
 A pp512 pass timed by phase with `Instant` (a temporary build, 40 passes a line): 51.5 ms,

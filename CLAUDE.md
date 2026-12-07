@@ -295,6 +295,10 @@ Design points that span files:
   16 query rows, holds their queries in registers and steps through 32 positions at a time
   with a running maximum and sum, so no scores reach memory and one launch covers a chunk.
   On the 5090, prompts +2-4% at 64 to 256 tokens, +3-7% at 512, +16-35% at 2048 (2026-11-20).
+  Head size 256 has its own (`attn_flash_256`, Qwen4): half the values a block (grid z), and
+  the sparse mask as a bit per kept block of the block's tokens in shared memory; Qwen4 pp4096
+  +5% (2026-12-07). It is apart from `attn_flash` because one template for both slowed the
+  head-64 kernel 4-5%.
   **Past 128 tokens llama.cpp's matmul is no faster than ours; what a layer spends outside
   its matmuls is** (attention, `swiglu`, the f16 conversions: 285 us against 80 at 192
   tokens before this). The kernel that makes a matmul's input writes it in the form the
