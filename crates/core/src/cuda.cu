@@ -4078,10 +4078,10 @@ extern "C" __global__ void hc_combine(float* x, ulong x_off, const float* out, u
     x[x_off + i] += 2.0f * sigmoidf(w) * out[out_off + (ulong)t * d + i % d];
 }
 
-// Depthwise causal conv and silu over n tokens, a thread per channel taking them in order:
-// out[t][c] = silu(sum_k w[c][k] in(t + k dil)), in(i) being tail row i below keep =
-// (taps - 1) dil, else input row i - keep (rows in_stride apart). The tail then keeps the last
-// keep inputs, for the next pass.
+// Depthwise causal conv and silu over n tokens: out[t][c] = silu(sum_k w[c][k] in(t + k dil)),
+// in(i) being tail row i below keep = (taps - 1) dil, else input row i - keep (rows in_stride
+// apart). A thread per channel takes the tokens under keep in order, which read the tail, then
+// keeps the last keep inputs there for the next pass; `conv_silu_rows` takes the rest.
 extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ulong out_off,
                                      float* tail, const float* w, uint n, uint ch, uint taps,
                                      uint dil, uint in_stride) {
@@ -4090,7 +4090,7 @@ extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ul
     uint keep = (taps - 1) * dil;
     const float* xc = x + x_off + c;
     const float* wc = w + (ulong)c * taps;
-    for (uint t = 0; t < n; t++) {
+    for (uint t = 0; t < n && t < keep; t++) {
         float s = 0;
         for (uint k = 0; k < taps; k++) {
             uint i = t + k * dil;
@@ -4103,6 +4103,22 @@ extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ul
         uint i = n + r;
         tail[(ulong)r * ch + c] = i < keep ? tail[(ulong)i * ch + c] : xc[(ulong)(i - keep) * in_stride];
     }
+}
+
+// `conv_silu`'s tokens from keep on, a thread per (token, channel): they read only the input,
+// so they run side by side (a thread per channel took a prompt chunk's 512 tokens in order).
+extern "C" __global__ void conv_silu_rows(const float* x, ulong x_off, float* out, ulong out_off,
+                                          const float* w, uint n, uint ch, uint taps, uint dil,
+                                          uint in_stride) {
+    uint keep = (taps - 1) * dil;
+    ulong i = (ulong)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (ulong)(n - keep) * ch) return;
+    uint c = i % ch, t = keep + i / ch;
+    const float* xc = x + x_off + c;
+    const float* wc = w + (ulong)c * taps;
+    float s = 0;
+    for (uint k = 0; k < taps; k++) s += wc[k] * xc[(ulong)(t + k * dil - keep) * in_stride];
+    out[out_off + (ulong)t * ch + c] = s * sigmoidf(s);
 }
 
 // Gated DeltaNet, a warp per DN_COLS state columns j0.. of value head h, over n tokens in order;

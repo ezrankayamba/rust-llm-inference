@@ -136,7 +136,7 @@ const GEMM_PARTS_MAX: usize = 16;
 const GEMM_BLOCKS_MIN: usize = 256;
 /// Fewest tokens the f16 GEMM is used for.
 pub const GEMM_MIN_TOKENS: usize = 129;
-const OTHER_KERNELS: [&str; 36] = [
+const OTHER_KERNELS: [&str; 37] = [
     "delta_norm",
     "index_pool",
     "index_scores",
@@ -147,6 +147,7 @@ const OTHER_KERNELS: [&str; 36] = [
     "hc_merge",
     "hc_combine",
     "conv_silu",
+    "conv_silu_rows",
     "delta_net",
     "mul_sigmoid_heads",
     "ple_gate",
@@ -2854,6 +2855,20 @@ impl<'a> Batch<'a> {
             l.arg(v);
         }
         self.launch(l, grid(ch.div_ceil(ELT_THREADS), ELT_THREADS as u32));
+        let keep = (taps - 1) * dil;
+        if n > keep {
+            let mut l = self.call(self.gpu.other("conv_silu_rows"));
+            l.arg(&x.0.0)
+                .arg(&x_off)
+                .arg(&out.0.0)
+                .arg(&o_off)
+                .arg(&w.0);
+            for v in &a {
+                l.arg(v);
+            }
+            let m = (n - keep) * ch;
+            self.launch(l, grid(m.div_ceil(ELT_THREADS), ELT_THREADS as u32));
+        }
     }
 
     /// Gated DeltaNet over `n` tokens: `qkv` holds each token's conv output (query heads, key
