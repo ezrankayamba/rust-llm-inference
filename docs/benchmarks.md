@@ -37,6 +37,16 @@ Tried and dropped, each against the build before it:
   0.22 eligible warps a scheduler, 10.7 cycles an instruction, 128 blocks on 170
   multiprocessors. Branch `pp-c3`.
 
+Two more, each against main (7bc1fcb):
+
+- The fused gate, up and SwiGLU kernel with 32 pairs a tile, its 50.7 KB of shared memory
+  dynamic (`CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`), so a typical expert is one
+  block: pp512 9414, 9761 -> 9666, 9631 (level in the noise), pp4096 8589, 8619 -> 8379, 8396
+  (-2.5%). Branch `pp-d1`.
+- DeltaNet with 16 state columns a block (256 blocks, two a multiprocessor, its four products
+  of a chunk side by side): pp512 9835, 9744 -> 9822, 9667, pp4096 8629, 8636 -> 8538, 8540
+  (-1.1%). Branch `pp-e1`.
+
 Against llama.cpp's fast phase in the entry below (~10200 tok/s pp512, ~9250 pp4096): pp512
 ~0.96, pp4096 ~0.93, from these numbers (not an alternated run).
 
