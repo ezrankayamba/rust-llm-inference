@@ -3,6 +3,28 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B CPU decode: fewer parallel passes, AVX-VNNI row kernel, BF16 dot
+
+Three changes: a decoded token's small loops take `with_min_len` and the matvecs that share an
+input run as one `matvecs` pass; the x86 one-row kernel takes `vpdpbusd` for 32-weight formats
+(bit-equal to AVX2); BF16 rows are dotted with the weights widened in registers
+(`simd::dot_bf16`) instead of dequantized first. CPU-only `bench --gpu-layers 0 --pp 0 --tg 128
+--reps 3`, tok/s, main against the branch alternating with 25 s rests, then `llama-bench -dev none
+-ngl 0 -t 24 -n 128 -r 5`:
+
+| | main | branch | llama.cpp |
+|---|---|---|---|
+| PC (Core Ultra 9 285), 16 threads | 15.1, 13.9, 14.0 | 14.7, 15.0, 15.1 | - |
+| PC, 24 threads | 15.0, 15.1, 15.2 | 14.9, 14.9, 14.9 | 15.57 ± 1.43, 15.18 ± 1.31, 15.39 ± 1.34 |
+| M4, 10 threads | 17.6, 17.6 | 18.5, 18.3 | - |
+
+At 24 threads on the PC 0.97 of llama.cpp, as main was in this run (llama.cpp measured 16.4-16.6
+on 2026-12-06): the AVX-VNNI row kernel gained nothing in decode there, which reads weights as
+fast as it multiplies them. The first change alone, the run before: 16 threads 14.4, 14.1 ->
+14.6, 14.9; 24 threads 15.2, 15.1 -> 15.1, 15.0; llama.cpp 14.15 ± 2.68, 14.50 ± 1.87. 16 threads
+stay within 1-3% of 24. M4 with 29 layers on Metal, against llama.cpp `-ngl 29`: pp512 151.3 /
+139.16 (round 1 after the build, both low: 84.4 / 133.54), tg128 22.6 / 18.03, 21.4 / 19.00.
+
 ## 2026-12-06: Qwen4-35B-A3B CPU prompts: BF16 tiles, AVX-VNNI, 512-token chunks (Core Ultra 9 285)
 
 CPU-only `bench --gpu-layers 0 --threads 24 --pp 512`, tok/s, each step on top of the last:
