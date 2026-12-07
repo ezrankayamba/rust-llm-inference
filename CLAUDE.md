@@ -342,7 +342,9 @@ Design points that span files:
   ones 2-5% slower): 12 launches a dense layer, was 20. A Qwen3 MoE layer takes 14: its chosen
   experts' gate and up stacks are one launch too (decode only; 1.5% slower over a prompt chunk),
   `norm_rope` does the per-head query and key norms with the rotation, and an f32/f16 matvec of
-  up to 256 rows (the router) gets a block of 8 warps per row. Over prompt chunks of 16+ tokens an F32
+  up to 256 rows (the router) gets a block of 8 warps per row, as does a matvec of any type whose
+  4-row blocks would leave multiprocessors idle (Qwen4's 260 x 8192 stream mixing: decode 155 ->
+  183 tok/s on the 5090). Over prompt chunks of 16+ tokens an F32
   router is a tiled f32 matmul (`matmul_f32_tiled`: 32 rows by 32 tokens, the columns in parts
   that add into y) where the warp-per-row matmul ran 2 TFLOPS: Qwen3-30B-A3B pp128 +29%,
   pp512 +9%. That took Qwen3-30B-A3B decode

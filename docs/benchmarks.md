@@ -3,6 +3,47 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B decode on CUDA: wide matvecs, DeltaNet and top-k kernels (RTX 5090)
+
+Nsight (`--cuda-graph-trace=node`, 128 tokens each) put a decoded token at 6.91 ms against
+llama.cpp's 5.49: 5.62 ms of kernels against 4.64, the rest idle. The 260 x 8192 stream-mixing
+matvecs (a Q8_0 and a BF16 a layer) took 13.6-14.6 us each where llama.cpp's took 5.1-7.1: 65
+blocks of 4 rows on 170 multiprocessors. `delta_net` took 8.6 us a layer (llama.cpp 3.4) and
+`moe_topk` 7 (3.2). Three changes, each on top of the last:
+
+1. A matvec of any type takes a block of 8 warps per row (`MATVEC_SB` now has `MATVEC`'s wide
+   mode) where 4-row blocks would leave multiprocessors idle.
+2. `delta_net`'s lanes take a column and every eighth row, llama.cpp's layout: one 3-step sum
+   covers a warp's 4 columns, where each column took two sums over all 32 lanes.
+3. `moe_topk` keeps up to 256 experts in registers, one (logit, expert) reduction a pick.
+
+`bench --gpu-layers 999 --pp 0`, tok/s, each step against the one before, alternating over
+2 rounds (5 x tg128):
+
+| | before | after |
+|---|---:|---:|
+| 1 | 155.3, 155.4 | 183.5, 183.0 |
+| 2 + 3 | 183.5, 182.9 | 194.0, 192.1 |
+
+Tried and dropped: positions from a device word for a decoded token (about 55 of its 1295 graph
+nodes were updated every token). tg128 193.5 against 193.6, so the updates were not the cost;
+`cuGraphLaunch` takes ~275 us of CPU a token and queueing the token's launches ~220, with the GPU
+idle, which is most of what remains between tokens.
+
+Against llama.cpp 74e7f44 (`q4bench4.py`: alternated, 30 s rests, nvidia-smi every 100 ms):
+
+| | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
+|---|---:|---|---:|---|---:|
+| tg128 r0 | 193.4 ± 0.1 | 2910 MHz, 89%, 358 W, 46 C | 190.9 ± 3.4 | 2925 MHz, 93%, 307 W, 44 C | 1.013 |
+| tg128 r1 | 193.4 ± 0.1 | 2910 MHz, 89%, 358 W, 46 C | 196.5 ± 0.8 | 2917 MHz, 95%, 315 W, 44 C | 0.984 |
+| tg128 r2 | 193.7 ± 0.2 | 2910 MHz, 89%, 360 W, 45 C | 192.2 ± 8.9 | 2917 MHz, 95%, 318 W, 44 C | 1.008 |
+| tg64 @ d4096 r0 | 181.2 ± 0.1 | 2895 MHz, 88%, 384 W, 47 C | 171.0 ± 3.3 | 2925 MHz, 92%, 283 W, 44 C | 1.060 |
+| tg64 @ d4096 r1 | 181.3 ± 0.1 | 2895 MHz, 90%, 384 W, 47 C | 178.5 ± 6.5 | 2602 MHz, 89%, 158 W, 44 C | 1.016 |
+| tg64 @ d4096 r2 | 179.7 ± 2.4 | 2895 MHz, 89%, 380 W, 47 C | 181.6 ± 8.4 | 2542 MHz, 89%, 149 W, 42 C | 0.990 |
+
+Peak VRAM: rli 19.90-20.63 GB, llama.cpp 20.08-20.62. Decode was 0.79-0.83 of llama.cpp and
+0.70-0.72 at depth 4096; it is now level at both.
+
 ## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: checkpoints, graphs, CPU state (RTX 5090)
 
 At pp512 the GPU was 58-62% busy. Timing a pass's phases on the host found 60 ms of forward
