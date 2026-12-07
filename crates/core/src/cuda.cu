@@ -4182,29 +4182,36 @@ extern "C" __global__ void conv_silu_rows(const float* x, ulong x_off, float* ou
 }
 
 // Gated DeltaNet, a warp per DN_COLS state columns j0.. of value head h, over n tokens in order;
-// the columns' state stays in registers, lane l holding rows l, l + 32, ... (dk <= 32 DN_ROWS).
-// Columns of S update independently, so the warps share nothing. Per token: q and k (key head
-// h % n_k) scaled to unit length; S = decay S; delta = (v - k^T S) beta; S += k delta^T;
-// o = q^T S / sqrt(dk), computed from the old S as decay q^T S + (q . k) delta, written to o
-// unnormed (`delta_norm` norms it over the head). beta = sigmoid(ba[t][h]), decay =
-// exp(softplus(ba[t][n_v + h] + dt_bias[h]) a[h]).
+// the columns' state stays in registers. Lane l takes column j0 + l % DN_COLS, rows l / DN_COLS,
+// + DN_LANES, ... (dk <= DN_LANES DN_ROWS), so a sum over a column is 3 shuffle steps for all
+// the warp's columns at once (a column's rows over the whole warp took 2 full sums per column:
+// 8.6 us a decoded token's layer, llama.cpp's layout 3.4). Columns of S update independently,
+// so the warps share nothing. Per token: q and k (key head h % n_k) scaled to unit length;
+// S = decay S; delta = (v - k^T S) beta; S += k delta^T; o = q^T S / sqrt(dk), computed from
+// the old S as decay q^T S + (q . k) delta, written to o unnormed (`delta_norm` norms it over
+// the head). beta = sigmoid(ba[t][h]), decay = exp(softplus(ba[t][n_v + h] + dt_bias[h]) a[h]).
 #define DN_COLS 4
-#define DN_ROWS 8
+#define DN_LANES 8
+#define DN_ROWS 16
+__device__ inline float col_sum(float v) {
+    for (int o = DN_COLS; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+    return v;
+}
+
 extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const float* ba,
                                      ulong ba_off, const float* dt_bias, const float* a,
                                      float* S, float* o, ulong o_off, uint n, uint dk, uint n_k,
                                      uint n_v, uint ch, float eps, float scale) {
-    uint lane = threadIdx.x % 32;
+    uint lane = threadIdx.x % 32, c = lane % DN_COLS, g = lane / DN_COLS;
     uint w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, per_head = dk / DN_COLS;
     if (w >= n_v * per_head) return;
     uint h = w / per_head, j0 = (w % per_head) * DN_COLS, kh = h % n_k;
-    float* Sh = S + (ulong)h * dk * dk + j0;
-    float st[DN_ROWS][DN_COLS];
+    float* Sh = S + (ulong)h * dk * dk + j0 + c;
+    float st[DN_ROWS];
 #pragma unroll
     for (uint r = 0; r < DN_ROWS; r++) {
-        uint i = lane + 32 * r;
-#pragma unroll
-        for (uint c = 0; c < DN_COLS; c++) st[r][c] = i < dk ? Sh[(ulong)i * dk + c] : 0.0f;
+        uint i = g + DN_LANES * r;
+        st[r] = i < dk ? Sh[(ulong)i * dk] : 0.0f;
     }
     const float al_bias = dt_bias[h], a_h = a[h];
     for (uint t = 0; t < n; t++) {
@@ -4213,53 +4220,38 @@ extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const floa
         float nq = 0, nk = 0;
 #pragma unroll
         for (uint r = 0; r < DN_ROWS; r++) {
-            uint i = lane + 32 * r;
+            uint i = g + DN_LANES * r;
             qv[r] = i < dk ? row[kh * dk + i] : 0.0f;
             kv[r] = i < dk ? row[(n_k + kh) * dk + i] : 0.0f;
             nq += qv[r] * qv[r];
             nk += kv[r] * kv[r];
         }
-        float vv[DN_COLS];
-#pragma unroll
-        for (uint c = 0; c < DN_COLS; c++) vv[c] = row[2 * n_k * dk + h * dk + j0 + c];
+        float vv = row[2 * n_k * dk + h * dk + j0 + c];
         const float* bt = ba + ba_off + (ulong)t * 2 * n_v;
         float beta = sigmoidf(bt[h]);
         float al = bt[n_v + h] + al_bias;
         float decay = expf((al > 20.0f ? al : logf(1.0f + expf(al))) * a_h);
-        float rq = rsqrtf(warp_sum(nq) + eps), rk = rsqrtf(warp_sum(nk) + eps);
-        float qk = 0;
+        float rq = rsqrtf(col_sum(nq) + eps), rk = rsqrtf(col_sum(nk) + eps);
+        float qk = 0, ks = 0, qs = 0;
 #pragma unroll
         for (uint r = 0; r < DN_ROWS; r++) {
-            qv[r] *= rq;
-            kv[r] *= rk;
             qk += qv[r] * kv[r];
+            ks += kv[r] * st[r];
+            qs += qv[r] * st[r];
         }
-        qk = warp_sum(qk);
-        float out_c = 0;
+        qk = col_sum(qk) * rq * rk;
+        ks = col_sum(ks) * rk;
+        qs = col_sum(qs) * rq;
+        float delta = (vv - decay * ks) * beta;
+        float out = (decay * qs + qk * delta) * scale;
 #pragma unroll
-        for (uint c = 0; c < DN_COLS; c++) {
-            float ks = 0, qs = 0;
-#pragma unroll
-            for (uint r = 0; r < DN_ROWS; r++) {
-                ks += kv[r] * st[r][c];
-                qs += qv[r] * st[r][c];
-            }
-            ks = warp_sum(ks);
-            qs = warp_sum(qs);
-            float delta = (vv[c] - decay * ks) * beta;
-            float out = (decay * qs + qk * delta) * scale;
-            if (lane == c) out_c = out;
-#pragma unroll
-            for (uint r = 0; r < DN_ROWS; r++) st[r][c] = decay * st[r][c] + kv[r] * delta;
-        }
-        if (lane < DN_COLS) o[o_off + (ulong)t * n_v * dk + h * dk + j0 + lane] = out_c;
+        for (uint r = 0; r < DN_ROWS; r++) st[r] = decay * st[r] + kv[r] * rk * delta;
+        if (g == 0) o[o_off + (ulong)t * n_v * dk + h * dk + j0 + c] = out;
     }
 #pragma unroll
     for (uint r = 0; r < DN_ROWS; r++) {
-        uint i = lane + 32 * r;
-#pragma unroll
-        for (uint c = 0; c < DN_COLS; c++)
-            if (i < dk) Sh[(ulong)i * dk + c] = st[r][c];
+        uint i = g + DN_LANES * r;
+        if (i < dk) Sh[(ulong)i * dk] = st[r];
     }
 }
 

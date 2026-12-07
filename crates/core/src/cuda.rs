@@ -2948,7 +2948,7 @@ impl<'a> Batch<'a> {
     ) {
         let DeltaShape { dk, n_k, n_v, eps } = sh;
         let (vd, ch) = (dk * n_v, dk * (2 * n_k + n_v));
-        assert!(n >= 1 && dk <= 256 && n_v.is_multiple_of(n_k));
+        assert!(n >= 1 && dk <= 128 && n_v.is_multiple_of(n_k));
         assert!(qkv.1 + n * ch <= qkv.0.len() && z.1 + (n - 1) * zstride + vd <= z.0.len());
         assert!(ba.1 + n * 2 * n_v <= ba.0.len() && o.1 + n * vd <= o.0.len());
         assert!(dt_bias.len() == n_v && a.len() == n_v && norm.len() == dk);
