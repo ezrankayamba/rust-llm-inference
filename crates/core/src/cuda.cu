@@ -3558,6 +3558,7 @@ __device__ inline uint warp_min_u(uint v) {
     return v;
 }
 
+#define TOPK_REG 8
 // One warp per token: softmax over its n_expert router logits, then the k largest as its ids[]
 // and w[] (renormalized to sum to 1 when norm is set). With a shared expert, a token has k + 1
 // weights, the last its sigmoid gate. Takes up to 2048 experts (64 per lane).
@@ -3572,6 +3573,58 @@ extern "C" __global__ void moe_topk(const float* logits, const float* shared_gat
     shared_gate += tok;
     ids += (ulong)tok * k;
     w += (ulong)tok * (k + shared);
+    float chosen = 0;
+    if (n_expert <= 32 * TOPK_REG) {
+        // A lane's experts in registers, and one reduction of (logit, expert) a pick: through
+        // shared memory with a maximum and then a minimum it took 7 us a decoded token's layer
+        // (Qwen4's 256 experts), llama.cpp's way 3.2.
+        float v[TOPK_REG], mx = NEG_INF;
+#pragma unroll
+        for (uint j = 0; j < TOPK_REG; j++) {
+            uint e = lane + 32 * j;
+            v[j] = e < n_expert ? logits[e] : NEG_INF;
+            mx = fmaxf(mx, v[j]);
+        }
+        mx = warp_max(mx);
+        float sum = 0;
+#pragma unroll
+        for (uint j = 0; j < TOPK_REG; j++)
+            if (lane + 32 * j < n_expert) sum += expf(v[j] - mx);
+        sum = warp_sum(sum);
+        for (uint i = 0; i < k; i++) {
+            float bv = NEG_INF;
+            uint be = 0xffffffffu;
+#pragma unroll
+            for (uint j = 0; j < TOPK_REG; j++) {
+                if (v[j] > bv) {
+                    bv = v[j];
+                    be = lane + 32 * j;
+                }
+            }
+            // The largest logit, the lowest expert among equals.
+            for (int o = 16; o > 0; o >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffff, bv, o);
+                uint oe = __shfl_xor_sync(0xffffffff, be, o);
+                if (ov > bv || (ov == bv && oe < be)) {
+                    bv = ov;
+                    be = oe;
+                }
+            }
+#pragma unroll
+            for (uint j = 0; j < TOPK_REG; j++)
+                if (lane + 32 * j == be) v[j] = NEG_INF;
+            float wi = expf(bv - mx) / sum;
+            chosen += wi;
+            if (lane == 0) {
+                ids[i] = be < n_expert ? be : 0;  // no winner (NaN logits): stay inside the stack
+                wk[i] = wi;
+            }
+        }
+        __syncwarp();
+        for (uint i = lane; i < k; i += 32) w[i] = norm ? wk[i] / chosen : wk[i];
+        if (lane == 0 && shared) w[k] = 1.0f / (1.0f + expf(-shared_gate[0]));
+        return;
+    }
     float mx = NEG_INF;
     for (uint e = lane; e < n_expert; e += 32) {
         lg[e] = logits[e];
@@ -3582,7 +3635,6 @@ extern "C" __global__ void moe_topk(const float* logits, const float* shared_gat
     for (uint e = lane; e < n_expert; e += 32) sum += expf(lg[e] - mx);
     sum = warp_sum(sum);
     ulong taken = 0;
-    float chosen = 0;
     for (uint i = 0; i < k; i++) {
         float bv = NEG_INF;
         uint be = 0xffffffffu;

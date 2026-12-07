@@ -4035,6 +4035,53 @@ mod tests {
         }
     }
 
+    /// Routing against the CPU's softmax and top k, with experts in registers (up to 256)
+    /// and in shared memory, ties going to the lower expert. Needs an NVIDIA GPU.
+    #[test]
+    fn moe_topk_matches_cpu_with_few_and_many_experts() {
+        let (n_tok, k) = (5, 8);
+        for n_expert in [60, 256, 300] {
+            let mut seed = 3u32;
+            let mut next = move || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) % 64) as f32 / 8.0 // coarse, so logits tie
+            };
+            let logits: Vec<f32> = (0..n_tok * n_expert).map(|_| next()).collect();
+            let gate: Vec<f32> = (0..n_tok).map(|t| t as f32 - 2.0).collect();
+            let gpu = Gpu::new(&[0u8; 16], &[(0, 16)]).expect("CUDA device");
+            let (lb, gb) = (gpu.upload(&logits), gpu.upload(&gate));
+            let (ids, w) = (gpu.alloc_ids(n_tok * k), gpu.alloc(n_tok * (k + 1)));
+            let mut b = gpu.batch();
+            b.moe_topk(&lb, &gb, &ids, &w, n_expert, k, true, true, n_tok);
+            b.finish();
+            let mut got_w = vec![0f32; n_tok * (k + 1)];
+            gpu.read(&w, &mut got_w);
+            let got_ids = gpu.stream.clone_dtoh(&ids.0).expect("download");
+            for t in 0..n_tok {
+                let l = &logits[t * n_expert..][..n_expert];
+                let mut order: Vec<usize> = (0..n_expert).collect();
+                order.sort_by(|&a, &b| l[b].total_cmp(&l[a]).then(a.cmp(&b)));
+                let mx = l.iter().copied().fold(f32::MIN, f32::max);
+                let sum: f32 = l.iter().map(|v| (v - mx).exp()).sum();
+                let p: Vec<f32> = order[..k]
+                    .iter()
+                    .map(|&e| (l[e] - mx).exp() / sum)
+                    .collect();
+                let chosen: f32 = p.iter().sum();
+                for i in 0..k {
+                    assert_eq!(got_ids[t * k + i] as usize, order[i], "{n_expert} experts");
+                    let (g, want) = (got_w[t * (k + 1) + i], p[i] / chosen);
+                    assert!(
+                        (g - want).abs() < 1e-5,
+                        "{n_expert} experts: {g} against {want}"
+                    );
+                }
+                let gate_w = 1.0 / (1.0 + (-gate[t]).exp());
+                assert!((got_w[t * (k + 1) + k] - gate_w).abs() < 1e-6);
+            }
+        }
+    }
+
     /// The matmul over rows grouped by expert against one int8 matvec per row: the same
     /// arithmetic in another order. An expert with more rows than a block takes, experts with
     /// none, and a last row tile partly filled. Needs an NVIDIA GPU.
