@@ -516,10 +516,24 @@ fn moe(
 ) {
     let (ne, k, n_embd) = (experts.len(), c.n_expert_used, c.n_embd);
     let (xb, ids) = (At(&s.xb, 0), &s.route_ids);
-    if n >= ROUTER_TILED_TOKENS && router.ty == GgmlType::F32 {
-        let o = At(&s.router, 0);
-        b.to_f16_zero(xb, 0, &s.xh, &[(o, n * router.rows)]);
-        b.matmul_f32_add(router.rows, router.cols, router.offset, xb, o, n);
+    // F32 routers, and shared experts' one-row gates, as the tiled f32 matmul, its outputs
+    // zeroed in one launch: Qwen4's gate on the warp-per-row matmul was 16 blocks, 109 us of
+    // a 512-token chunk's layer.
+    let tiled = |w: &Weight| n >= ROUTER_TILED_TOKENS && w.ty == GgmlType::F32;
+    let gate_tiled = shared.is_some_and(|(gi, _)| tiled(gi));
+    let (ro, so) = (At(&s.router, 0), At(&s.shared_gate, 0));
+    let zs: Vec<_> = [
+        (tiled(router), (ro, n * router.rows)),
+        (gate_tiled, (so, n)),
+    ]
+    .into_iter()
+    .filter_map(|(t, z)| t.then_some(z))
+    .collect();
+    if !zs.is_empty() {
+        b.to_f16_zero(xb, 0, &s.xh, &zs);
+    }
+    if tiled(router) {
+        b.matmul_f32_add(router.rows, router.cols, router.offset, xb, ro, n);
     } else if n <= ROUTER_MATVEC_TOKENS
         && matches!(router.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
     {
@@ -532,7 +546,11 @@ fn moe(
         mm(b, router, xb, At(&s.router, 0), n);
     }
     if let Some((gi, _)) = shared {
-        mm(b, gi, xb, At(&s.shared_gate, 0), n);
+        if gate_tiled {
+            b.matmul_f32_add(gi.rows, gi.cols, gi.offset, xb, so, n);
+        } else {
+            mm(b, gi, xb, so, n);
+        }
     }
     b.moe_topk(
         &s.router,
