@@ -138,7 +138,7 @@ const GEMM_PARTS_WIDE: usize = 32;
 const GEMM_BLOCKS_MIN: usize = 256;
 /// Fewest tokens the f16 GEMM is used for.
 pub const GEMM_MIN_TOKENS: usize = 129;
-const OTHER_KERNELS: [&str; 37] = [
+const OTHER_KERNELS: [&str; 39] = [
     "delta_norm",
     "index_pool",
     "index_scores",
@@ -151,6 +151,8 @@ const OTHER_KERNELS: [&str; 37] = [
     "conv_silu",
     "conv_silu_rows",
     "delta_net",
+    "delta_prep",
+    "delta_chunks",
     "mul_sigmoid_heads",
     "ple_gate",
     "mla_rows",
@@ -248,6 +250,30 @@ pub struct DeltaShape {
     pub n_k: usize,
     pub n_v: usize,
     pub eps: f32,
+}
+
+/// Tokens a chunk of DeltaNet's chunked form (`DN_C` in cuda.cu); passes of this many tokens or
+/// more take it ([`Batch::delta_net`]).
+const DN_CHUNK: usize = 32;
+
+impl DeltaShape {
+    /// Whether a pass of `n` tokens takes the chunked kernels: their state slices and
+    /// shared-memory tiles hold up to 128 key dims, 16 columns a block.
+    fn chunked(&self, n: usize) -> bool {
+        n >= DN_CHUNK && self.dk <= 128 && self.dk.is_multiple_of(16)
+    }
+
+    /// The scratch values [`Batch::delta_net`] needs over `n` tokens (0 where it takes the
+    /// token-by-token kernel): per value head and chunk, four chunk-by-`dk` matrices, a
+    /// chunk-by-chunk one and the chunk's decay.
+    pub fn scratch(&self, n: usize) -> usize {
+        let span = 4 * DN_CHUNK * self.dk + DN_CHUNK * DN_CHUNK + 1;
+        if self.chunked(n) {
+            self.n_v * n.div_ceil(DN_CHUNK) * span
+        } else {
+            0
+        }
+    }
 }
 
 /// The shapes of Qwen4's key-block indexer for one pass of [`Batch::index_scores`],
@@ -2882,7 +2908,9 @@ impl<'a> Batch<'a> {
     /// Gated DeltaNet over `n` tokens: `qkv` holds each token's conv output (query heads, key
     /// heads, value heads), `z` its output gate (rows `zstride` apart), `ba` its beta and alpha
     /// logits per value head; `s` is the state (a `dk x dk` matrix per value head), updated in
-    /// place; `o` gets each token's normed, gated output.
+    /// place; `o` gets each token's normed, gated output. Passes of [`DN_CHUNK`]+ tokens take
+    /// the chunked form, in `scratch` of [`DeltaShape::scratch`] values: a prompt chunk's
+    /// tokens one at a time were 16% of a 512-token prompt on an RTX 5090.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_net(
         &mut self,
@@ -2897,6 +2925,7 @@ impl<'a> Batch<'a> {
         o: At<'_>,
         n: usize,
         sh: DeltaShape,
+        scratch: &GpuBuf,
     ) {
         let DeltaShape { dk, n_k, n_v, eps } = sh;
         let (vd, ch) = (dk * n_v, dk * (2 * n_k + n_v));
@@ -2910,23 +2939,50 @@ impl<'a> Batch<'a> {
         let u = |v: usize| u32::try_from(v).expect("fits u32");
         let dims = [u(n), u(dk), u(n_k), u(n_v), u(ch)];
         let scale = 1.0 / (dk as f32).sqrt();
-        let mut l = self.call(self.gpu.other("delta_net"));
-        l.arg(&qkv.0.0)
-            .arg(&offs[0])
-            .arg(&ba.0.0)
-            .arg(&offs[1])
-            .arg(&dt_bias.0)
-            .arg(&a.0)
-            .arg(&s.0)
-            .arg(&o.0.0)
-            .arg(&offs[2]);
-        for v in &dims {
-            l.arg(v);
+        if sh.chunked(n) {
+            assert!(scratch.len() >= sh.scratch(n));
+            let mut l = self.call(self.gpu.other("delta_prep"));
+            l.arg(&qkv.0.0)
+                .arg(&offs[0])
+                .arg(&ba.0.0)
+                .arg(&offs[1])
+                .arg(&dt_bias.0)
+                .arg(&a.0)
+                .arg(&scratch.0);
+            for v in &dims {
+                l.arg(v);
+            }
+            l.arg(&eps).arg(&scale);
+            self.launch(l, grid2(n_v, n.div_ceil(DN_CHUNK), 256));
+            let (n_u, dk_u, nv_u) = (u(n), u(dk), u(n_v));
+            let mut l = self.call(self.gpu.other("delta_chunks"));
+            l.arg(&scratch.0)
+                .arg(&s.0)
+                .arg(&o.0.0)
+                .arg(&offs[2])
+                .arg(&n_u)
+                .arg(&dk_u)
+                .arg(&nv_u);
+            self.launch(l, grid2(n_v, dk / 16, 128));
+        } else {
+            let mut l = self.call(self.gpu.other("delta_net"));
+            l.arg(&qkv.0.0)
+                .arg(&offs[0])
+                .arg(&ba.0.0)
+                .arg(&offs[1])
+                .arg(&dt_bias.0)
+                .arg(&a.0)
+                .arg(&s.0)
+                .arg(&o.0.0)
+                .arg(&offs[2]);
+            for v in &dims {
+                l.arg(v);
+            }
+            l.arg(&eps).arg(&scale);
+            // A warp per DN_COLS columns of a head, four warps a block.
+            let warps = n_v * dk / DN_COLS;
+            self.launch(l, grid(warps.div_ceil(4), 128));
         }
-        l.arg(&eps).arg(&scale);
-        // A warp per DN_COLS columns of a head, four warps a block.
-        let warps = n_v * dk / DN_COLS;
-        self.launch(l, grid(warps.div_ceil(4), 128));
         let (o_off, z_off) = (o.1 as u64, z.1 as u64);
         let dims = [u(n_v), u(dk), u(zstride)];
         let mut l = self.call(self.gpu.other("delta_norm"));
@@ -4674,6 +4730,91 @@ mod tests {
             assert!(
                 err < 5e-3,
                 "{n_head}/{n_kv} heads of {head_dim}: max difference {err}"
+            );
+        }
+    }
+
+    /// DeltaNet's chunked form against its token-by-token kernel, over the same inputs and
+    /// starting state: one pass of `n` tokens and `n` passes of one, the outputs and the state
+    /// they leave. Chunks whole and partial, a single one, key heads shared, and a `dk` under
+    /// 128. Needs an NVIDIA GPU.
+    #[test]
+    fn chunked_delta_net_matches_token_by_token() {
+        for (dk, n_k, n_v, n) in [
+            (128, 2, 4, 32),
+            (128, 2, 4, 33),
+            (128, 1, 2, 100),
+            (64, 2, 2, 70),
+        ] {
+            let mut seed = 11u32;
+            let mut rand = |m: usize, lo: f32, hi: f32| -> Vec<f32> {
+                (0..m)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        lo + (hi - lo) * (seed >> 8) as f32 / 16777216.0
+                    })
+                    .collect()
+            };
+            let gpu = Gpu::new(&[0; 256], &[(0, 256)]).expect("CUDA device");
+            let (vd, ch) = (dk * n_v, dk * (2 * n_k + n_v));
+            let qkv = gpu.upload(&rand(n * ch, -1.0, 1.0));
+            let z = gpu.upload(&rand(n * vd, -2.0, 2.0));
+            let ba = gpu.upload(&rand(n * 2 * n_v, -3.0, 3.0));
+            let dt_bias = gpu.upload(&rand(n_v, -1.0, 1.0));
+            let a = gpu.upload(&rand(n_v, -1.5, -0.1));
+            let norm = gpu.upload(&rand(dk, 0.5, 1.5));
+            let s0 = rand(n_v * dk * dk, -0.2, 0.2);
+            let sh = DeltaShape {
+                dk,
+                n_k,
+                n_v,
+                eps: 1e-6,
+            };
+            assert!(sh.chunked(n));
+            let scratch = gpu.alloc(sh.scratch(n));
+            let run = |per_token: bool| {
+                let (s, o) = (gpu.upload(&s0), gpu.alloc(n * vd));
+                let mut b = gpu.batch();
+                if per_token {
+                    for t in 0..n {
+                        let (q, zt) = (At(&qkv, t * ch), At(&z, t * vd));
+                        let (bt, ot) = (At(&ba, t * 2 * n_v), At(&o, t * vd));
+                        b.delta_net(q, zt, vd, bt, &dt_bias, &a, &norm, &s, ot, 1, sh, &scratch);
+                    }
+                } else {
+                    let (q, zt, bt) = (At(&qkv, 0), At(&z, 0), At(&ba, 0));
+                    b.delta_net(
+                        q,
+                        zt,
+                        vd,
+                        bt,
+                        &dt_bias,
+                        &a,
+                        &norm,
+                        &s,
+                        At(&o, 0),
+                        n,
+                        sh,
+                        &scratch,
+                    );
+                }
+                b.finish();
+                let (mut sv, mut ov) = (vec![0f32; s0.len()], vec![0f32; n * vd]);
+                gpu.read(&s, &mut sv);
+                gpu.read(&o, &mut ov);
+                (sv, ov)
+            };
+            let (want, got) = (run(true), run(false));
+            let diff = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max)
+            };
+            let (ds, d_o) = (diff(&want.0, &got.0), diff(&want.1, &got.1));
+            assert!(
+                ds < 1e-4 && d_o < 1e-3,
+                "dk {dk}, {n_k}/{n_v} heads, {n} tokens: state {ds}, output {d_o}"
             );
         }
     }

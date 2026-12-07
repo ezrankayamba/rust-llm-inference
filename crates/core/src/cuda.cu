@@ -4203,6 +4203,161 @@ extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const floa
     }
 }
 
+// `delta_net` over a prompt chunk, DN_C tokens at a time (the chunked form of the gated delta
+// rule). Within a chunk starting from state S0, with g_t the cumulative decay to token t and
+// r(t, s) = g_t / g_s: (I + A) D = beta V - (beta g K) S0, A[t][s] = beta_t r(t, s) k_t.k_s
+// for s < t, so D = U - W S0 by forward substitution; o = (g Q) S0 + P D with P[t][s] =
+// r(t, s) q_t.k_s for s <= t; the next S = g_last S0 + Kd^T D, Kd_s = r(last, s) k_s.
+// `delta_prep` computes U, W, g Q, Kd, P and g_last for every (value head, chunk) at once, a
+// block each; `delta_chunks` takes the chunks in order, a block per (value head, DN_BC state
+// columns). Rows past n are zeros with no decay, so they change nothing. Every r is at most 1.
+#define DN_C 32
+#define DN_K 128
+#define DN_BC 16
+#define DN_SPAN(dk) (4 * DN_C * (dk) + DN_C * DN_C + 1)
+extern "C" __global__ void delta_prep(const float* qkv, ulong qkv_off, const float* ba,
+                                      ulong ba_off, const float* dt_bias, const float* a,
+                                      float* sc, uint n, uint dk, uint n_k, uint n_v, uint ch,
+                                      float eps, float scale) {
+    __shared__ float qs[DN_C][DN_K + 1], ks[DN_C][DN_K + 1], A[DN_C][DN_C + 1];
+    __shared__ float lg[DN_C], beta[DN_C];
+    uint h = blockIdx.x, c = blockIdx.y, kh = h % n_k, tid = threadIdx.x, nt = blockDim.x;
+    uint t0 = c * DN_C, len = min(DN_C, n - t0);
+    for (uint e = tid; e < DN_C * DN_K; e += nt) {
+        uint t = e / DN_K, i = e % DN_K;
+        bool on = t < len && i < dk;
+        const float* row = qkv + qkv_off + (ulong)(t0 + t) * ch;
+        qs[t][i] = on ? row[kh * dk + i] : 0.0f;
+        ks[t][i] = on ? row[(n_k + kh) * dk + i] : 0.0f;
+    }
+    if (tid < DN_C) {
+        float b = 0, l = 0;
+        if (tid < len) {
+            const float* bt = ba + ba_off + (ulong)(t0 + tid) * 2 * n_v;
+            b = sigmoidf(bt[h]);
+            float al = bt[n_v + h] + dt_bias[h];
+            l = (al > 20.0f ? al : logf(1.0f + expf(al))) * a[h];
+        }
+        beta[tid] = b;
+        lg[tid] = l;
+    }
+    __syncthreads();
+    // Unit length, a warp per row; q also times scale.
+    uint warp = tid / 32, lane = tid % 32;
+    for (uint t = warp; t < DN_C; t += nt / 32) {
+        float sq = 0, sk = 0;
+        for (uint i = lane; i < DN_K; i += 32) {
+            sq += qs[t][i] * qs[t][i];
+            sk += ks[t][i] * ks[t][i];
+        }
+        float rq = rsqrtf(warp_sum(sq) + eps) * scale, rk = rsqrtf(warp_sum(sk) + eps);
+        for (uint i = lane; i < DN_K; i += 32) {
+            qs[t][i] *= rq;
+            ks[t][i] *= rk;
+        }
+    }
+    if (tid == 0)
+        for (uint t = 1; t < DN_C; t++) lg[t] += lg[t - 1];
+    __syncthreads();
+    float* U = sc + (ulong)(h * gridDim.y + c) * DN_SPAN(dk);
+    float *W = U + DN_C * dk, *Qg = W + DN_C * dk, *Kd = Qg + DN_C * dk, *P = Kd + DN_C * dk;
+    for (uint e = tid; e < DN_C * DN_C; e += nt) {
+        uint t = e / DN_C, s = e % DN_C;
+        float kk = 0, qk = 0;
+        if (s <= t)
+            for (uint i = 0; i < dk; i++) {
+                kk += ks[t][i] * ks[s][i];
+                qk += qs[t][i] * ks[s][i];
+            }
+        float r = s <= t ? expf(lg[t] - lg[s]) : 0.0f;
+        A[t][s] = s < t ? beta[t] * kk * r : 0.0f;
+        P[e] = qk * r;
+    }
+    __syncthreads();
+    // Forward substitution, a thread per column of beta V (U) or of beta g K (W).
+    if (tid < 2 * dk) {
+        bool v = tid < dk;
+        uint j = v ? tid : tid - dk;
+        float* out = v ? U : W;
+        const float* vrow = qkv + qkv_off + (ulong)t0 * ch + 2 * n_k * dk + h * dk + j;
+        float x[DN_C];
+#pragma unroll
+        for (uint t = 0; t < DN_C; t++) {
+            float s = 0;
+            if (t < len) s = beta[t] * (v ? vrow[(ulong)t * ch] : expf(lg[t]) * ks[t][j]);
+#pragma unroll
+            for (uint u = 0; u < t; u++) s -= A[t][u] * x[u];
+            x[t] = s;
+            out[t * dk + j] = s;
+        }
+    }
+    float last = lg[DN_C - 1];
+    for (uint e = tid; e < DN_C * dk; e += nt) {
+        uint t = e / dk, i = e % dk;
+        Qg[e] = expf(lg[t]) * qs[t][i];
+        Kd[e] = expf(last - lg[t]) * ks[t][i];
+    }
+    if (tid == 0) P[DN_C * DN_C] = expf(last);
+}
+
+// 128 threads a block, which holds its DN_BC columns of the head's state in shared memory.
+extern "C" __global__ void delta_chunks(const float* sc, float* S, float* o, ulong o_off,
+                                        uint n, uint dk, uint n_v) {
+    __shared__ float Ss[DN_K][DN_BC + 1], D[DN_C][DN_BC], Ws[DN_C * DN_K], Qs[DN_C * DN_K];
+    uint h = blockIdx.x, j0 = blockIdx.y * DN_BC, tid = threadIdx.x;
+    uint chunks = (n + DN_C - 1) / DN_C;
+    float* Sh = S + (ulong)h * dk * dk + j0;
+    for (uint e = tid; e < dk * DN_BC; e += 128) Ss[e / DN_BC][e % DN_BC] = Sh[(ulong)(e / DN_BC) * dk + e % DN_BC];
+    for (uint c = 0; c < chunks; c++) {
+        const float* U = sc + (ulong)(h * chunks + c) * DN_SPAN(dk);
+        const float *W = U + DN_C * dk, *Qg = W + DN_C * dk, *Kd = Qg + DN_C * dk;
+        const float* P = Kd + DN_C * dk;
+        uint t0 = c * DN_C, len = min(DN_C, n - t0);
+        for (uint e = tid; e < DN_C * dk; e += 128) {
+            Ws[e] = W[e];
+            Qs[e] = Qg[e];
+        }
+        __syncthreads();
+        // D = U - W S0 and the S0 part of o, (t, column) pairs a thread.
+        float qs[DN_C * DN_BC / 128];
+#pragma unroll
+        for (uint r = 0; r < DN_C * DN_BC / 128; r++) {
+            uint e = tid + 128 * r, t = e / DN_BC, jj = e % DN_BC;
+            float ws = 0, q = 0;
+            for (uint i = 0; i < dk; i++) {
+                float s = Ss[i][jj];
+                ws += Ws[t * dk + i] * s;
+                q += Qs[t * dk + i] * s;
+            }
+            D[t][jj] = U[t * dk + j0 + jj] - ws;
+            qs[r] = q;
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint r = 0; r < DN_C * DN_BC / 128; r++) {
+            uint e = tid + 128 * r, t = e / DN_BC, jj = e % DN_BC;
+            float out = qs[r];
+            for (uint s = 0; s <= t; s++) out += P[t * DN_C + s] * D[s][jj];
+            if (t < len) o[o_off + (ulong)(t0 + t) * n_v * dk + h * dk + j0 + jj] = out;
+        }
+        float g = P[DN_C * DN_C];
+        for (uint i = tid; i < dk; i += 128) {
+            float acc[DN_BC];
+#pragma unroll
+            for (uint jj = 0; jj < DN_BC; jj++) acc[jj] = g * Ss[i][jj];
+            for (uint s = 0; s < DN_C; s++) {
+                float kd = Kd[s * dk + i];
+#pragma unroll
+                for (uint jj = 0; jj < DN_BC; jj++) acc[jj] += kd * D[s][jj];
+            }
+#pragma unroll
+            for (uint jj = 0; jj < DN_BC; jj++) Ss[i][jj] = acc[jj];
+        }
+        __syncthreads();
+    }
+    for (uint e = tid; e < dk * DN_BC; e += 128) Sh[(ulong)(e / DN_BC) * dk + e % DN_BC] = Ss[e / DN_BC][e % DN_BC];
+}
+
 // DeltaNet's output, a block per (token, value head) of dk: RMS-normed over the head, times
 // norm and sigmoid(z), in place.
 extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulong z_off,

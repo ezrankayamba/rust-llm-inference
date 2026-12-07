@@ -105,6 +105,8 @@ struct Bufs {
     /// The indexer's queries, and the key blocks each keeps.
     qi: GpuBuf,
     sel: GpuIds,
+    /// DeltaNet's chunked form's scratch ([`DeltaShape::scratch`]).
+    dn: GpuBuf,
 }
 
 impl Bufs {
@@ -130,8 +132,14 @@ impl Bufs {
             val: gpu.alloc(cap * d),
             qi: gpu.alloc((cap * q.idx_heads * q.idx_dim).max(1)),
             sel: gpu.alloc_ids((cap * keep_blocks(q).unwrap_or(0)).max(1)),
+            dn: gpu.alloc(delta_shape(q, 0.0).scratch(cap).max(1)),
         }
     }
+}
+
+fn delta_shape(q: &Config4, eps: f32) -> DeltaShape {
+    let (dk, n_k, n_v) = (q.dk, q.n_k, q.n_v);
+    DeltaShape { dk, n_k, n_v, eps }
 }
 
 /// The key blocks a query keeps: the most any layer's `top_k` holds.
@@ -577,9 +585,22 @@ fn run(
                 let (sm, tail) = st.delta[l].as_ref().expect("DeltaNet state");
                 mm4(b, s, &[&dl.qkvz, &dl.ba], xb, &[qkvz, ba], n, int8);
                 b.conv_silu(qkvz, ch + vd, qkv, tail, conv, n, ch, q.conv, 1);
-                let shape = DeltaShape { dk, n_k, n_v, eps };
+                let shape = delta_shape(q, eps);
                 let z = At(&bf.a, ch);
-                b.delta_net(qkv, z, ch + vd, ba, dt_bias, a, norm, sm, o, n, shape);
+                b.delta_net(
+                    qkv,
+                    z,
+                    ch + vd,
+                    ba,
+                    dt_bias,
+                    a,
+                    norm,
+                    sm,
+                    o,
+                    n,
+                    shape,
+                    &bf.dn,
+                );
                 mm_each(b, s, &[&dl.out], o, &[out], n, int8, Fed::No);
             }
             (
