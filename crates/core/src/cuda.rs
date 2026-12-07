@@ -457,8 +457,9 @@ pub struct Gpu {
 }
 
 /// Compiles `SOURCE` on a thread of its own with a large stack. NVRTC recurses deeply: at
-/// 0398a34 a compile needed 512-768 KB of stack, and with `matvec_q8_0`'s unrolled steps over
-/// 1 MB, the whole of a Windows main thread's, where the binaries overflowed at startup.
+/// 0398a34 a compile needed 512-768 KB of stack, and with a Q8_0 matvec whose steps were unrolled
+/// (`docs/benchmarks.md`, 2026-12-07) over 1 MB, the whole of a Windows main thread's, where the
+/// binaries overflowed at startup.
 fn compile(opts: cudarc::nvrtc::CompileOptions, what: &str) -> Result<cudarc::nvrtc::Ptx, String> {
     std::thread::Builder::new()
         .stack_size(64 << 20)

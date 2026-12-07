@@ -3,6 +3,33 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B decode on CUDA: Q8_0 matvec steps read ahead, which did not gain (RTX 5090)
+
+Nsight on main (0398a34, `--cuda-graph-trace=node`, kernel times only): a decoded token's kernels
+take 4.37 ms, 2.19 of them `matvec_q8_0` (303 launches, 2.24 GB at ~1.02 TB/s). Its median by
+shape against llama.cpp's int8 `mul_mat_vec_q`: 12288 x 2048 (QKV and gate) 20.4 us against
+17.8, the 248320-row output head 360 against 321; the small matrices (512 to 8192 rows) 2.6-5.7
+us, where llama.cpp is no faster. The rest of the token is level with llama.cpp or ahead.
+
+Branch `q8dec`: a kernel of its own for Q8_0 whose lanes read their quants (a byte at a time:
+Q8_0 tensors need not be aligned in VRAM; 2-byte reads crashed on real models) and scales of 4
+steps before multiplying any, x f32 as before. Against main, alternating, two rounds:
+
+| | main | read ahead |
+|---|---:|---:|
+| Qwen4 tg128 | 207.8, 207.7 | 206.8, 206.8 |
+| Qwen4 tg512 | 209.0, 209.0 | 207.9, 207.9 |
+| Qwen3-0.6B-Q8_0 tg128 | 633.9, 633.8 | 655.1, 653.7 |
+
+Per shape (Nsight medians) nothing moved: 20.42 -> 20.54 us, 360 -> 366, 5.73 -> 5.63. The
+steps' latency was not the cost: the other warps on a multiprocessor hide it. Dropped. What
+differs from llama.cpp's is x: f32, 4 bytes read from L1/L2 per weight of 1.06, read again by
+every row's warp, where its int8 activations are 1 byte.
+
+The kernel's NVRTC compile needed 1-1.5 MB of stack (main's 512-768 KB), more than a Windows
+main thread has, and every binary overflowed at startup (tests run on 2 MB threads and passed).
+The compiles now run on a thread with a 64 MB stack (b1adac1).
+
 ## 2026-12-07: Qwen4-35B-A3B against llama.cpp on CUDA after the day's changes (RTX 5090)
 
 main at 75ab4cb (`q4bench5.py`, `q4bench6.py`: alternated, each engine warmed up on the test
