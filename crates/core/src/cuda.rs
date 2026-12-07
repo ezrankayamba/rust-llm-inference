@@ -860,6 +860,16 @@ impl Gpu {
             .expect("CUDA upload failed");
     }
 
+    /// Queues a copy of `n` values of `src` from `from` into `dst` at `to`, on the device.
+    pub fn copy(&self, src: &GpuBuf, from: usize, dst: &mut GpuBuf, to: usize, n: usize) {
+        self.stream
+            .memcpy_dtod(
+                &src.0.slice(from..from + n),
+                &mut dst.0.slice_mut(to..to + n),
+            )
+            .expect("CUDA copy failed");
+    }
+
     /// Copies the start of `src` into `out`, waiting for queued work.
     pub fn read(&self, src: &GpuBuf, out: &mut [f32]) {
         let src = src.0.slice(..out.len());

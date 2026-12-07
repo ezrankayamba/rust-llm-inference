@@ -6,7 +6,7 @@
 //!
 //! An attention layer with an indexer keeps its keys (each position's, and each complete
 //! block's, pooled) on the GPU too; past `top_k` positions each query attends to the blocks
-//! they pick, as on the CPU. The recurrent state is copied to the host whenever the CPU's state
+//! they pick, as on the CPU. The recurrent state is copied in VRAM whenever the CPU's state
 //! takes a checkpoint, and a pass that starts before what the state has taken in starts from
 //! the copy at its position (what is indexed by position, the KV cache and the indexer's keys,
 //! is simply written again).
@@ -160,8 +160,10 @@ pub(super) struct State4 {
     ple_tail: Option<GpuBuf>,
     /// Positions taken in.
     done: usize,
-    /// Copies of the recurrent buffers (`recurrent`'s order) at earlier positions, oldest first.
-    checkpoints: Vec<(usize, Vec<Vec<f32>>)>,
+    /// Copies of the recurrent buffers at earlier positions, oldest first, each one buffer in
+    /// VRAM holding them in `recurrent`'s order. Copied to the host, a checkpoint (61 reads of
+    /// 63 MB on Qwen4-35B-A3B) left the GPU idle for 35 ms, a third of a 512-token prompt.
+    checkpoints: Vec<(usize, GpuBuf)>,
 }
 
 impl State4 {
@@ -173,21 +175,24 @@ impl State4 {
     }
 
     /// Copies the recurrent state at `done`, keeping the latest [`CHECKPOINTS`], as
-    /// `qwen4::State::checkpoint` does.
+    /// `qwen4::State::checkpoint` does. The copies are queued on the device, after the pass.
     pub(super) fn checkpoint(&mut self, gpu: &Gpu) {
         if self.checkpoints.last().is_some_and(|c| c.0 == self.done) {
             return;
         }
-        if self.checkpoints.len() == CHECKPOINTS {
-            self.checkpoints.remove(0);
+        // The oldest checkpoint's buffer takes the new one.
+        let mut slab = if self.checkpoints.len() == CHECKPOINTS {
+            self.checkpoints.remove(0).1
+        } else {
+            let len = self.recurrent().map(|b| b.len()).sum();
+            gpu.alloc(len)
+        };
+        let mut at = 0;
+        for b in self.recurrent() {
+            gpu.copy(b, 0, &mut slab, at, b.len());
+            at += b.len();
         }
-        let copy = self.recurrent().map(|b| {
-            let mut v = vec![0.0; b.len()];
-            gpu.read(b, &mut v);
-            v
-        });
-        let copy = copy.collect();
-        self.checkpoints.push((self.done, copy));
+        self.checkpoints.push((self.done, slab));
     }
 
     /// Goes back to the checkpoint at `pos` (or to the start), the one the CPU's state went
@@ -204,12 +209,14 @@ impl State4 {
             None if pos == 0 => None,
             _ => panic!("no checkpoint of Qwen4's state on CUDA at {pos}"),
         };
-        let data = saved.as_ref().map(|s| s.1.as_slice());
-        for (i, b) in self.recurrent().enumerate() {
-            match data {
-                Some(d) => gpu.write(b, &d[i]),
-                None => gpu.write(b, &vec![0.0; b.len()]),
+        let mut at = 0;
+        for b in self.recurrent() {
+            let n = b.len();
+            match &saved {
+                Some((_, slab)) => gpu.copy(slab, at, b, 0, n),
+                None => gpu.write(b, &vec![0.0; n]),
             }
+            at += n;
         }
         self.checkpoints.extend(saved);
         self.done = pos;
