@@ -481,10 +481,13 @@ Design points that span files:
   (replacing those, or the global reads, with nothing changed a step by under 0.1 us of 2.2).
   Count with `nvdisasm` (`nvcc -DRLI_MMA -arch=sm_80 -cubin` on a copy of cuda.cu with the
   alignment attribute spelled for MSVC), not by reasoning. From compute capability 12.0 the
-  int8 matmuls of 8+ tokens are the lean kernels (`MATMUL_MMK` Q4_K, `MATMUL_MMK6` Q6_K; a
+  int8 matmuls of 8+ tokens are the lean kernels (`MATMUL_MMK` Q4_K and, with `Q8` set, Q8_0,
+  which has no other int8 kernel, so only from 8 tokens and not for expert stacks;
+  `MATMUL_MMK6` Q6_K; a
   third compile with no register cap; `RLI_CUDA_LEAN=0/1`; `has_gemm` and `has_gemm_dense`
-  then say no for those types, so every length is int8 (types without lean kernels, Q8_0 and
-  Q5_0, take the f16 GEMM from 129 tokens: Qwen3-0.6B-Q8_0 pp512 5.3x), logits ~0.15-0.19 from `precise` where the f16 paths
+  then say no for those types, so every length is int8 (Q5_0, without a lean kernel, takes
+  the f16 GEMM from 129 tokens; Q8_0 did, and the lean one took Qwen3-0.6B-Q8_0 pp512 1.3-1.4x
+  further, pp128 4.3-4.8x), logits ~0.15-0.19 from `precise` where the f16 paths
   gave 0.07-0.10): llama.cpp's layout, 16-byte reads with every lane busy, `ldmatrix` into
   the multiply's registers, three float operations a result, two row groups a warp against
   one load of the tokens at 64 and 128 tokens a block, and the work (a tile's 128-column

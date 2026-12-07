@@ -3,6 +3,59 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: conv, GEMM parts, chunked DeltaNet, Q8_0 int8 (RTX 5090)
+
+A 512-token prompt's GPU time before (`RLI_CUDA_PROF=1`): the experts' lean Q4_K matmul 25.5%,
+`delta_net` 15.9% (its 512 tokens in order), the Q8_0 matrices written out as f16 every chunk
+for the f16 GEMM (`dequant Q8_0` 9.5%, `to_f16` 3.5%, most of the GEMM's 19%), the stream
+mixing's 260 x 8192 BF16 matrix on the 64x64 tile in 40 blocks (93 us a launch), `conv_silu`
+3.6% (a thread per channel, the tokens in order). Four steps, each on top of the last:
+
+1. `conv_silu_rows`: the tokens past the tail, a thread per (token, channel); 171 -> 44 us a layer.
+2. `gemm_parts`: up to 32 column parts (of 4+ steps) where 16 can't fill the GPU; that matrix
+   takes the 128x128 tile in 28 parts.
+3. DeltaNet's chunked form for passes of 32+ tokens: `delta_prep` (a block per value head and
+   chunk of 32: decays, the chunk's key and query products, forward substitution) and
+   `delta_chunks` (a block per value head and 16 state columns, the chunks in order); 756 -> 444
+   us a layer. `chunked_delta_net_matches_token_by_token` checks it against the old kernel.
+4. `mmk_q8_0_t*`: `MATMUL_MMK` with Q8_0 weights (a step a row's 4 blocks, no offsets), for
+   chunks of 8+ tokens; decode keeps the f32 matvec, expert stacks their kernels.
+
+`bench --gpu-layers 999`, tok/s, alternating (20 x pp512, 5 x pp4096):
+
+| | main (7316afa) | 1 | 2 | 3 | 4 |
+|---|---:|---:|---:|---:|---:|
+| pp512 | 3959, 3991 | 4128, 4100 | 4352, 4339 | 4596, 4652 | 4870, 4973 |
+| pp4096 | 4854, 4831 | 5054, 5042 | 5355, 5376 | 5839, 5848 | 6386, 6402 |
+| tg128 | 155 | | | 154.6 | |
+
+Step 4 on Qwen3-0.6B-Q8_0 (from the f32 matmul at 128 tokens, the f16 GEMM at 512): pp128 8300
+-> 35452, 39710; pp512 55429, 55380 -> 77599, 72938. Accuracy, `eval_quant --batch --tokens 512`
+on README.md: Qwen3-0.6B KL mean 0.000003 -> 0.0021, top-1 99.8% -> 97.5% (int8 activations,
+the level of other dense models); Qwen4 (`--ref-cpu`) KL 0.0073 -> 0.0101, top-1 96.7% -> 98.0%.
+`f16_kv_cache_stays_close_to_f32` takes 0.1 on CUDA now: its fixture's Q8_0 matrices moved the
+batched logits 0.029-0.046 from f32.
+
+Against llama.cpp 74e7f44 (`q4bench.py`: alternated, 30 s rests, nvidia-smi every 100 ms; 100 x
+pp512, 20 x pp4096, 5 x tg128):
+
+| | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
+|---|---:|---|---:|---|---:|
+| pp512 r0 | 4955.6 ± 108.9 | 2910 MHz, 61%, 289 W, 49 C | 5446.2 ± 650.8 | 1485 MHz, 58%, 33 W, 42 C | 0.910 |
+| pp512 r1 | 4902.7 ± 129.2 | 2910 MHz, 58%, 279 W, 46 C | 10004.8 ± 1249.1 | 2887 MHz, 85%, 483 W, 51 C | 0.490 |
+| pp512 r2 | 4885.5 ± 143.5 | 2910 MHz, 62%, 282 W, 47 C | 9932.3 ± 1343.3 | 2895 MHz, 85%, 484 W, 52 C | 0.492 |
+| pp4096 r0 | 6383.0 ± 34.3 | 2895 MHz, 88%, 371 W, 50 C | 7367.0 ± 1848.9 | 2887 MHz, 85%, 449 W, 52 C | 0.866 |
+| pp4096 r1 | 6403.9 ± 30.6 | 2895 MHz, 87%, 371 W, 51 C | 6346.1 ± 351.8 | 2902 MHz, 53%, 330 W, 49 C | 1.009 |
+| pp4096 r2 | 6362.1 ± 37.4 | 2895 MHz, 90%, 373 W, 52 C | 6639.7 ± 1208.7 | 2887 MHz, 77%, 380 W, 52 C | 0.958 |
+| tg128 r0 | 155.0 ± 1.1 | 2917 MHz, 91%, 309 W, 49 C | 187.8 ± 3.2 | 2917 MHz, 92%, 313 W, 48 C | 0.825 |
+| tg128 r1 | 154.6 ± 0.2 | 2917 MHz, 91%, 316 W, 48 C | 187.8 ± 16.6 | 2917 MHz, 95%, 319 W, 46 C | 0.823 |
+| tg128 r2 | 154.9 ± 0.5 | 2917 MHz, 91%, 315 W, 47 C | 194.1 ± 3.3 | 2917 MHz, 95%, 317 W, 45 C | 0.798 |
+
+Peak VRAM: rli 20.33-20.52 GB, llama.cpp 20.53-20.61. llama.cpp's pp512 runs of 20 on earlier
+days (5000-6100) caught its GPU at idle clocks, as round 0 here did: warm, it runs ~10000. Ours
+keeps the GPU 58-62% busy over a 512-token prompt, at 280 W to its 483: time between kernels,
+not their speed, is most of what is left there.
+
 ## 2026-12-07: Qwen4-35B-A3B CPU decode: fewer parallel passes, AVX-VNNI row kernel, BF16 dot
 
 Three changes: a decoded token's small loops take `with_min_len` and the matvecs that share an
