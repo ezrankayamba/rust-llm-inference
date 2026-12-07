@@ -100,7 +100,7 @@ struct Bufs {
     /// The low-rank map down (the streams' output weights last), and its activation.
     lo: GpuBuf,
     act: GpuBuf,
-    /// The block's output, before it goes into the streams.
+    /// The block's output, before it goes into the streams; first the tokens' embeddings.
     out: GpuBuf,
     /// Three general buffers: DeltaNet's projection, conv output and recurrence output; the
     /// attention's queries and gates; the n-gram embedding's keys, normed gate and conv output.
@@ -419,7 +419,7 @@ pub(super) fn forward(
     cu: &Cuda,
     model: &Model,
     state: &mut (dyn Any + Send),
-    xs: &mut [f32],
+    xs: &mut Vec<f32>,
     ple: Option<&[f32]>,
     pos: usize,
     logits: Option<&mut [f32]>,
@@ -433,7 +433,7 @@ pub(super) fn forward(
     }
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
-    let n = xs.len() / (q.hc * c.n_embd);
+    let n = xs.len() / c.n_embd;
     assert!(
         pos + n <= st.kv.max_ctx,
         "position {} beyond the GPU KV cache ({})",
@@ -470,7 +470,10 @@ pub(super) fn forward(
         s.logits = cu.gpu.alloc(rows * vocab);
         fresh = true;
     }
-    cu.gpu.write(&mut bf.x, xs);
+    // The streams start as copies of the embedding, so a quarter of them crosses the bus
+    // (`hc_spread` makes the rest): 16 MB from pageable memory took 1.4 ms of a 512-token
+    // pass, the CPU's copies and freeing them 1.7 more.
+    cu.gpu.write(&mut bf.out, xs);
     if let Some(e) = ple {
         cu.gpu.write(&mut bf.emb, e);
     }
@@ -520,6 +523,7 @@ pub(super) fn forward(
             true
         }
         None => {
+            xs.resize(n * q.hc * c.n_embd, 0.0);
             cu.gpu.read(&bf.x, xs);
             false
         }
@@ -602,6 +606,7 @@ fn run(
     let int8 = !model.precise;
     let shape = (q, d, eps, int8);
     let (x, xb, out) = (At(&bf.x, 0), At(&s.xb, 0), At(&bf.out, 0));
+    b.hc_spread(x, out, n, q.hc, d);
     for (l, (layer, g)) in w.layers.iter().zip(&q4.layers).enumerate() {
         if let (Some(p), Some(gp), Some(pc)) = (&layer.ple, &g.ple, &q.ple) {
             let (emb, key, val) = (At(&bf.emb, 0), At(&bf.a, 0), At(&bf.val, 0));

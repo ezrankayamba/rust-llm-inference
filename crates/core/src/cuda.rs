@@ -140,7 +140,8 @@ const GEMM_PARTS_WIDE: usize = 32;
 const GEMM_BLOCKS_MIN: usize = 256;
 /// Fewest tokens the f16 GEMM is used for.
 pub const GEMM_MIN_TOKENS: usize = 129;
-const OTHER_KERNELS: [&str; 39] = [
+const OTHER_KERNELS: [&str; 40] = [
+    "hc_spread",
     "delta_norm",
     "index_pool",
     "index_scores",
@@ -2851,6 +2852,24 @@ impl<'a> Batch<'a> {
 
     /// `act[t][r] = silu(lo[t][r] * inv)` for the first `rank` values of `n` rows of `lo`,
     /// `stride` apart (a hyper-connection's low-rank activation).
+    /// Writes each of the `n` tokens' embedding at `e` (`d` values) as all `hc` of its
+    /// residual streams at `x`.
+    pub fn hc_spread(&mut self, x: At<'_>, e: At<'_>, n: usize, hc: usize, d: usize) {
+        let len = n * hc * d;
+        assert!(x.1 + len <= x.0.len() && e.1 + n * d <= e.0.len());
+        let (x_off, e_off) = (x.1 as u64, e.1 as u64);
+        let (n_u, hc_u, d_u) = (n as u32, hc as u32, d as u32);
+        let mut l = self.call(self.gpu.other("hc_spread"));
+        l.arg(&x.0.0)
+            .arg(&x_off)
+            .arg(&e.0.0)
+            .arg(&e_off)
+            .arg(&n_u)
+            .arg(&hc_u)
+            .arg(&d_u);
+        self.launch(l, grid(len.div_ceil(ELT_THREADS), ELT_THREADS as u32));
+    }
+
     pub fn hc_silu(
         &mut self,
         lo: At<'_>,

@@ -342,7 +342,7 @@ pub(super) fn forward(
     m: &Metal,
     model: &Model,
     state: &mut (dyn Any + Send),
-    xs: &mut [f32],
+    xs: &mut Vec<f32>,
     ple: Option<&[f32]>,
     pos: usize,
     logits: Option<&mut [f32]>,
@@ -356,7 +356,8 @@ pub(super) fn forward(
     }
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
-    let n = xs.len() / (q.hc * c.n_embd);
+    let (d, wide) = (c.n_embd, q.hc * c.n_embd);
+    let n = xs.len() / d;
     st.kv.reserve(m, pos + n);
     st.reserve(m, q, pos + n, n);
     let vocab = model.output.rows;
@@ -378,7 +379,12 @@ pub(super) fn forward(
     assert!(n <= bf.cap);
     // SAFETY: the scratch lock is held and no GPU work is in flight.
     unsafe {
-        bf.x.as_mut_slice()[..xs.len()].copy_from_slice(xs);
+        let x = &mut bf.x.as_mut_slice()[..n * wide];
+        for (streams, e) in x.chunks_exact_mut(wide).zip(xs.chunks_exact(d)) {
+            streams
+                .chunks_exact_mut(d)
+                .for_each(|s| s.copy_from_slice(e));
+        }
         if let Some(e) = ple {
             bf.emb.as_mut_slice()[..e.len()].copy_from_slice(e);
         }
@@ -387,11 +393,12 @@ pub(super) fn forward(
     st.done = pos + n;
     // SAFETY: `run` waited for the GPU.
     unsafe {
-        xs.copy_from_slice(&bf.x.as_slice()[..xs.len()]);
         if let Some(out) = logits {
             out.copy_from_slice(&s.logits.as_slice()[..out.len()]);
             return true;
         }
+        xs.resize(n * wide, 0.0);
+        xs.copy_from_slice(&bf.x.as_slice()[..n * wide]);
     }
     false
 }

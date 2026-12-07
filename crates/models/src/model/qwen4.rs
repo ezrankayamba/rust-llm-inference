@@ -461,7 +461,7 @@ impl Model {
             let at = c * size;
             let (pos, m) = (start + at, chunk.len());
             let hist = &hist[..back + at + m];
-            let mut x = self.q4_embed(chunk, wide);
+            let mut x = self.q4_embed(chunk);
             let emb = q.ple.as_ref().map(|pc| self.ple_emb(pc, w, hist, pos, m));
             let tail = super::rows_in(at, at + m, n, rows);
             let mut first = 0;
@@ -478,6 +478,8 @@ impl Model {
                     continue;
                 }
                 first = a.layers();
+            } else {
+                x = spread(&x, d, q.hc);
             }
             let (kc, vc) = (&mut sess.k, &mut sess.v);
             self.q4_layers(w, q, st, kc, vc, emb.as_deref(), &mut x, pos, m, first);
@@ -516,16 +518,14 @@ impl Model {
         }
     }
 
-    fn q4_embed(&self, ids: &[u32], wide: usize) -> Vec<f32> {
+    /// The tokens' embeddings, `n_embd` a token: every residual stream's start ([`spread`]).
+    fn q4_embed(&self, ids: &[u32]) -> Vec<f32> {
         let d = self.cfg.n_embd;
         let embd = self.mat(&self.embd);
-        let mut x = vec![0.0; ids.len() * wide];
-        x.par_chunks_exact_mut(wide).zip(ids).for_each(|(x, &t)| {
-            embd.dequantize_row_into(t as usize, &mut x[..d]);
-            super::apply_scale(&self.embd, &mut x[..d]);
-            let (first, rest) = x.split_at_mut(d);
-            rest.chunks_exact_mut(d)
-                .for_each(|s| s.copy_from_slice(first));
+        let mut x = vec![0.0; ids.len() * d];
+        x.par_chunks_exact_mut(d).zip(ids).for_each(|(x, &t)| {
+            embd.dequantize_row_into(t as usize, x);
+            super::apply_scale(&self.embd, x);
         });
         x
     }
@@ -1056,4 +1056,16 @@ fn ngram_rows(pc: &PleConfig, hist: &[u32], i: usize, pos: usize) -> Vec<u64> {
         }
     }
     rows
+}
+
+/// The residual streams of tokens whose embeddings are `e` (`d` values a token): `hc` copies
+/// of each.
+fn spread(e: &[f32], d: usize, hc: usize) -> Vec<f32> {
+    let mut x = vec![0.0; e.len() * hc];
+    for (streams, e) in x.chunks_exact_mut(hc * d).zip(e.chunks_exact(d)) {
+        streams
+            .chunks_exact_mut(d)
+            .for_each(|s| s.copy_from_slice(e));
+    }
+    x
 }

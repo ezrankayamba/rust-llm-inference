@@ -1332,7 +1332,7 @@ impl Accelerator for Cuda {
         &self,
         model: &Model,
         state: &mut (dyn Any + Send),
-        xs: &mut [f32],
+        xs: &mut Vec<f32>,
         ple: Option<&[f32]>,
         pos: usize,
         logits: Option<&mut [f32]>,

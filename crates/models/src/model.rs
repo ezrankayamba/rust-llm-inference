@@ -94,14 +94,16 @@ pub trait Accelerator: Send + Sync {
     ) -> bool {
         forward_each(self, model, state, xs, pos, logits)
     }
-    /// Qwen4: [`Accelerator::forward_batch`] over rows of residual streams (`hc * n_embd`
-    /// each), whose n-gram embedding layer reads `ple`, each token's table rows
-    /// ([`Model::ple_emb`]). Only backends that attach to Qwen4 implement it.
+    /// Qwen4: [`Accelerator::forward_batch`] over tokens whose residual streams start as
+    /// their embeddings, `xs` (`n_embd` a token), and whose n-gram embedding layer reads
+    /// `ple`, each token's table rows ([`Model::ple_emb`]). When it returns false (layers are
+    /// left to the CPU), `xs` holds the streams (`hc * n_embd` a token). Only backends that
+    /// attach to Qwen4 implement it.
     fn forward_streams(
         &self,
         _model: &Model,
         _state: &mut (dyn Any + Send),
-        _xs: &mut [f32],
+        _xs: &mut Vec<f32>,
         _ple: Option<&[f32]>,
         _pos: usize,
         _logits: Option<&mut [f32]>,

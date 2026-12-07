@@ -4373,6 +4373,14 @@ extern "C" __global__ void rmsnorm_periodic(const float* x, ulong x_off, float* 
 
 __device__ inline float sigmoidf(float v) { return 1.0f / (1.0f + expf(-v)); }
 
+// x[t][s][j] = e[t][j]: each token's embedding as all hc of its residual streams.
+extern "C" __global__ void hc_spread(float* x, ulong x_off, const float* e, ulong e_off, uint n,
+                                     uint hc, uint d) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * hc * d) return;
+    x[x_off + i] = e[e_off + (ulong)(i / (hc * d)) * d + i % d];
+}
+
 // act[t][r] = silu(lo[t][r] inv) for the rank values of rows `stride` apart: the low-rank part
 // of a hyper-connection's map down (its last hc values per row are the streams' weights).
 extern "C" __global__ void hc_silu(const float* lo, ulong lo_off, float* act, ulong act_off,
