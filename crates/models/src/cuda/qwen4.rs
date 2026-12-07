@@ -11,7 +11,9 @@
 //! the copy at its position (what is indexed by position, the KV cache and the indexer's keys,
 //! is simply written again).
 
-use super::{Cuda, Fed, Kv, SCORE_BUDGET, Scratch, experts_of, gpu_routes, mm_each, moe};
+use super::{
+    Cuda, Fed, GraphSlot, Kv, SCORE_BUDGET, Scratch, experts_of, gpu_routes, mm_each, moe,
+};
 use crate::backend::BackendError;
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
@@ -73,7 +75,12 @@ pub(super) struct Q4Gpu {
     scratch: Mutex<Option<(Scratch, Bufs)>>,
     /// A one-token pass's launches as a CUDA graph, without logits and with them.
     graphs: Mutex<[Option<Graph>; 2]>,
+    /// A longer pass's, by tokens and logit rows, at most [`CHUNK_GRAPHS`] of them.
+    chunk_graphs: Mutex<Vec<((usize, usize), GraphSlot)>>,
 }
+
+/// Most graphs kept for passes of several tokens: the lengths that come up first keep theirs.
+const CHUNK_GRAPHS: usize = 64;
 
 impl Q4Gpu {
     pub(super) fn len(&self) -> usize {
@@ -384,6 +391,7 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
         },
         scratch: Mutex::new(None),
         graphs: Mutex::new([None, None]),
+        chunk_graphs: Mutex::new(Vec::new()),
     })
 }
 
@@ -450,10 +458,25 @@ pub(super) fn forward(
     let (s, bf) = (&*s, &*bf);
     let queue = |b: &mut Batch<'_>| run(b, q4, model, st, s, bf, n, pos, rows);
     // A token's ~1500 launches are replayed as a graph (positions and buffers that changed are
-    // updated in it); a prompt's are few against its work.
-    if n == 1 && rows <= 1 && !rli_core::cuda::profiling() {
+    // updated in it), and so are a longer pass's ~2500 from the second time its length and rows
+    // come up (a capture costs about what a replay saves).
+    let mut chunk_graphs = q4.chunk_graphs.lock().unwrap_or_else(|p| p.into_inner());
+    let at = chunk_graphs.iter().position(|(k, _)| *k == (n, rows));
+    let at = at.or_else(|| {
+        (n > 1 && chunk_graphs.len() < CHUNK_GRAPHS).then(|| {
+            chunk_graphs.push(((n, rows), (None, false)));
+            chunk_graphs.len() - 1
+        })
+    });
+    let profiling = rli_core::cuda::profiling();
+    if n == 1 && rows <= 1 && !profiling {
         let mut graphs = q4.graphs.lock().unwrap_or_else(|p| p.into_inner());
         cu.gpu.run_graph(&mut graphs[rows], queue);
+    } else if let Some((g, seen)) = at.map(|i| &mut chunk_graphs[i].1)
+        && std::mem::replace(seen, true)
+        && !profiling
+    {
+        cu.gpu.run_graph(g, queue);
     } else {
         let mut b = cu.gpu.batch();
         queue(&mut b);
