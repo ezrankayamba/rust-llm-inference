@@ -2284,8 +2284,8 @@ extern "C" __global__ void __launch_bounds__(128) NAME(                         
 }
 ATTN_FLASH(attn_flash_64, 64)
 ATTN_FLASH(attn_flash_128, 128)
-// `delta_net` over a prompt chunk on bf16 tensor cores, llama.cpp's schedule (its
-// `gdn_single`): a block of 8 warps per (value head, DM_V of its state columns) takes the
+// `delta_net` over a prompt chunk on bf16 tensor cores, after llama.cpp's `gdn_single`: a
+// block of 8 warps per (value head, DM_V of its state columns) takes the
 // tokens DM_C at a time, its part of the state held in the warps' accumulators throughout.
 // With g_t the cumulative log decay from the chunk's start and S0 the state there:
 // delta_t = beta_t (v_t - e^g_t k_t S0); (I + A) X = delta with A[t][s] = beta_t
@@ -2295,9 +2295,15 @@ ATTN_FLASH(attn_flash_128, 128)
 // what that left, and adds three products (hi hi, hi lo, lo hi), close to f32. dk is DM_D.
 // On the RTX 5090 the CUDA-core form (`delta_prep`, `delta_chunks`) took 360 us a 512-token
 // chunk's layer of Qwen4; llama.cpp's took 99.
+// DM_V is 16 where llama.cpp's is 32: a block waits on its chain of dependent steps (ncu:
+// 0.22 eligible warps a scheduler), and 32 made 128 blocks for 170 multiprocessors, one each;
+// at 16 two fit a multiprocessor and the four products of a chunk run side by side.
 #define DM_C 16
-#define DM_V 32
+#define DM_V 16
 #define DM_D 128
+// State tiles of 16 rows by 8 columns a warp holds, and tiles across a row.
+#define DM_TX (DM_V / 8)
+#define DM_ST (DM_D / 16 * DM_TX / 8)
 #define DM_P 4
 
 // The bf16 pair of (a, b), a in the low half; and the bf16 pair of what that left of them.
@@ -2345,11 +2351,11 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
     uint h = blockIdx.x / (DM_D / DM_V), v0 = (blockIdx.x % (DM_D / DM_V)) * DM_V;
     uint kh = h % n_k;
     float* Sh = S + (ulong)h * DM_D * DM_D + v0;
-    // Warp w's state tiles: w, w + 8, w + 16, w + 24 of the 8 x 4 tiles of 16 rows by 8.
-    float st[4][4];
+    // Warp w's state tiles: w, w + 8, .. of the 8 x DM_TX tiles of 16 rows by 8.
+    float st[DM_ST][4];
 #pragma unroll
-    for (uint j = 0; j < 4; j++) {
-        uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+    for (uint j = 0; j < DM_ST; j++) {
+        uint ti = warp + 8 * j, r = (ti / DM_TX) * 16 + gq, c = (ti % DM_TX) * 8 + q2;
         st[j][0] = Sh[(ulong)r * DM_D + c];
         st[j][1] = Sh[(ulong)r * DM_D + c + 1];
         st[j][2] = Sh[(ulong)(r + 8) * DM_D + c];
@@ -2403,18 +2409,18 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             }
         }
 #pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+        for (uint j = 0; j < DM_ST; j++) {
+            uint ti = warp + 8 * j, r = (ti / DM_TX) * 16 + gq, c = (ti % DM_TX) * 8 + q2;
             ss[r][c] = st[j][0];
             ss[r][c + 1] = st[j][1];
             ss[r + 8][c] = st[j][2];
             ss[r + 8][c + 1] = st[j][3];
         }
         __syncthreads();
-        {
-            // Warps 0-3: q S, 4-7: k S, 8 columns each.
-            uint c0 = (warp % 4) * 8;
-            bool isq = warp < 4;
+        if (warp < 4) {
+            // Warps 0-1: q S, 2-3: k S, 8 columns each.
+            uint c0 = (warp % 2) * 8;
+            bool isq = warp < 2;
             float acc[4] = {0, 0, 0, 0};
             auto bs = [&](uint k, uint nn) { return ss[k][c0 + nn]; };
             if (isq)
@@ -2433,10 +2439,9 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
                     dl[t][v] = bt[t] * (vv - dec * acc[e]);
                 }
             }
-        }
-        if (warp < 4) {
-            // Warps 0-1: k k^T, 2-3: q k^T, 8 columns each.
-            bool gram = warp < 2;
+        } else {
+            // Warps 4-5: k k^T, 6-7: q k^T, 8 columns each.
+            bool gram = warp < 6;
             uint c0 = (warp % 2) * 8;
             float acc[4] = {0, 0, 0, 0};
             auto bk = [&](uint k, uint nn) { return ks[c0 + nn][k]; };
@@ -2455,7 +2460,7 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             }
         }
         __syncthreads();
-        if (warp == 0) {
+        if (warp == 0 && lane < DM_V) {
             // X by forward substitution, a lane per column.
             float x[DM_C];
 #pragma unroll
@@ -2483,8 +2488,8 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
         __syncthreads();
         float dec = expf(last);
 #pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            uint ti = warp + 8 * j, r = (ti / 4) * 16, c = (ti % 4) * 8;
+        for (uint j = 0; j < DM_ST; j++) {
+            uint ti = warp + 8 * j, r = (ti / DM_TX) * 16, c = (ti % DM_TX) * 8;
 #pragma unroll
             for (uint e = 0; e < 4; e++) st[j][e] *= dec;
             dm_product<DM_C>(st[j], [&](uint m, uint k) { return ks[k][r + m]; },
@@ -2493,8 +2498,8 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
         __syncthreads();
     }
 #pragma unroll
-    for (uint j = 0; j < 4; j++) {
-        uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+    for (uint j = 0; j < DM_ST; j++) {
+        uint ti = warp + 8 * j, r = (ti / DM_TX) * 16 + gq, c = (ti % DM_TX) * 8 + q2;
         Sh[(ulong)r * DM_D + c] = st[j][0];
         Sh[(ulong)r * DM_D + c + 1] = st[j][1];
         Sh[(ulong)(r + 8) * DM_D + c] = st[j][2];

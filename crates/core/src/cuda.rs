@@ -307,7 +307,7 @@ impl Blocks {
 const SPARSE_CHUNK: usize = 256;
 /// The head size and state columns a block of `delta_mma` takes (`DM_D`, `DM_V` in cuda.cu).
 const DM_D: usize = 128;
-const DM_V: usize = 32;
+const DM_V: usize = 16;
 /// State columns a warp of [`Batch::delta_net`] holds (`DN_COLS` in cuda.cu).
 const DN_COLS: usize = 4;
 const SPARSE_THREADS: u32 = 128;
