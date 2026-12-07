@@ -3,6 +3,28 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B against llama.cpp on CUDA after the day's changes (RTX 5090)
+
+main at 75ab4cb (`q4bench5.py`, `q4bench6.py`: alternated, each engine warmed up on the test
+before its timed run, 30 s rests; nvidia-smi medians while busy; then `llsamp.py`,
+llama-bench's per-repetition rates):
+
+| | rli | llama.cpp (mean of its reps) | ratio |
+|---|---:|---:|---:|
+| pp512 r0 | 10203.4 [2902 MHz, 91%, 477 W, 52 C] | 7140.8 ± 2747 (slow phase) [2895 MHz, 84%, 470 W] | 1.429 |
+| pp512 r1 | 10212.9 [2887 MHz, 91%, 478 W, 54 C] | 10036.5 ± 273 [2887 MHz, 84%, 481 W] | 1.018 |
+| pp512 r2 | 10234.5 [2887 MHz, 91%, 478 W, 54 C] | 10030.4 ± 249 [2887 MHz, 83%, 476 W] | 1.020 |
+| pp4096 r0 | 9262.9 [2887 MHz, 87%, 447 W, 54 C] | 7012.8 ± 2211 (slow phase) [2872 MHz, 81%, 428 W] | 1.321 |
+| pp4096 r1 | 9267.1 [2887 MHz, 90%, 449 W, 56 C] | 8994.7 ± 1252 [2872 MHz, 85%, 457 W] | 1.030 |
+| pp4096 r2 | 9249.2 [2887 MHz, 92%, 451 W, 56 C] | 9212.3 ± 91 [2872 MHz, 87%, 461 W] | 1.004 |
+| tg128 r0-r2 | 207.7, 207.4, 207.7 [2910-2917 MHz, 96%, 387-391 W] | 194.3, 195.1, 191.7 [2917 MHz, 95%, 321-324 W] | 1.063-1.084 |
+| tg512 r0-r2 | 208.8, 208.9, 208.9 [2910-2917 MHz, 96%, 387-391 W] | 197.2, 195.0, 195.1 [2917 MHz, 95%, 326-328 W] | 1.059-1.071 |
+
+llama-bench per repetition: pp512 (100) median 10264, p25 10209, p75 10321; pp4096 (20)
+median 9267, p25 9228, p75 9336 (one at 3560). Against those medians: pp512 0.995, pp4096
+0.999 (both level; were 0.96 and 0.93 this morning), decode 1.06-1.08 ahead (was level).
+VRAM above idle: rli 19.9-20.6 GB, llama.cpp 20.1-20.6.
+
 ## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: flash attention at head size 256 with the sparse mask (RTX 5090)
 
 At pp4096 (nsys, kernel time per 512-token chunk over the 8 chunks), attention took 5626 us
