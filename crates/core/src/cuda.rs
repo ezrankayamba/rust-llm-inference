@@ -314,6 +314,8 @@ const DN_COLS: usize = 4;
 const SPARSE_THREADS: u32 = 128;
 /// Most key blocks `attn_softmax` masks by (`SM_BITS` words of bits in cuda.cu).
 const ATTN_MASK_BLOCKS: usize = 2048 * 32;
+/// Words of kept-block bits a block of `attn_flash_256` holds for its tokens.
+const FA_MASK_WORDS: u32 = 2048;
 /// Threads of `index_topk`: a multiple of 32 (its scans).
 const TOPK_THREADS: u32 = 256;
 
@@ -552,7 +554,7 @@ impl Gpu {
             }
             // Fused attention for prompt chunks; RLI_CUDA_FLASH=0 keeps the three kernels.
             if std::env::var("RLI_CUDA_FLASH").as_deref() != Ok("0") {
-                for hd in [64, 128] {
+                for hd in [64, 128, 256] {
                     let n = format!("attn_flash_{hd}");
                     attn_flash.push((hd, module.load_function(&n).map_err(err(&n))?));
                 }
@@ -3702,7 +3704,14 @@ impl<'a> Batch<'a> {
             );
             let gpu: &'a Gpu = self.gpu;
             let flash = gpu.attn_flash.iter().find(|(hd, _)| *hd == p.head_dim);
-            if let Some((_, f)) = flash.filter(|_| p.half && mask.is_none()) {
+            // Head size 256 takes its mask in the kernel, as a bit per kept block for each of
+            // a block's tokens (`FA_MASK_WORDS` in cuda.cu); it holds half the values a block.
+            let wide = p.head_dim == 256;
+            let fits = mask.is_none_or(|(_, b)| {
+                let words = (p.n_pos + p.n_tok).div_ceil(b.ratio as u32).div_ceil(32);
+                wide && (64 / g_n) * words <= FA_MASK_WORDS
+            });
+            if let Some((_, f)) = flash.filter(|_| p.half && fits && 64 % g_n == 0) {
                 let mut l = self.call(f);
                 l.arg(&q.0).arg(&k.0).arg(&v.0).arg(&out.0);
                 match half_out {
@@ -3715,8 +3724,17 @@ impl<'a> Batch<'a> {
                     .arg(&p.kv_dim)
                     .arg(&p.scale)
                     .arg(&p.n_tok);
+                let (sel, ratio, keep) = match mask {
+                    Some((sel, b)) => (sel, b.ratio as u32, b.keep as u32),
+                    None => (&gpu.zero_id, 0, 0),
+                };
+                if wide {
+                    l.arg(&sel.0).arg(&ratio).arg(&keep);
+                }
                 let rows = (p.n_tok as usize).div_ceil((64 / g_n) as usize);
-                self.launch(l, grid2(p.n_kv as usize, rows, 128));
+                let mut cfg = grid2(p.n_kv as usize, rows, 128);
+                cfg.grid_dim.2 = if wide { 2 } else { 1 };
+                self.launch(l, cfg);
                 if let Some(quant) = quant {
                     self.quantize(At(out, 0), q_len, quant);
                 }
@@ -5085,6 +5103,8 @@ mod tests {
         for (n_head, n_kv, hd, pos, n, ratio, keep) in [
             (16, 2, 256, 300, 40, 4, 32),
             (16, 2, 256, 100, 70, 4, 30),
+            (16, 2, 256, 1900, 150, 4, 480),
+            (16, 2, 256, 40, 30, 4, 512),
             (8, 2, 128, 517, 37, 4, 64),
             (16, 2, 256, 900, 1, 4, 64),
             (8, 2, 128, 100, 1, 4, 16),

@@ -2284,6 +2284,211 @@ extern "C" __global__ void __launch_bounds__(128) NAME(                         
 }
 ATTN_FLASH(attn_flash_64, 64)
 ATTN_FLASH(attn_flash_128, 128)
+// attn_flash for head size 256 (Qwen4) with its sparse attention's mask: the same steps, VD of
+// the HD values a block (grid z), the queries' fragments and all the sums not fitting in
+// registers together. Kept apart from attn_flash: one template for both slowed the head-64
+// kernel by 4-5% (Llama-3.2-1B pp2048).
+#define FA_MASK_WORDS 2048  // the block's tokens' kept-block bits
+template <uint HD, uint VD>
+__device__ inline void attn_flash_masked(const float* q, const float* kc, const float* vc, float* out,
+                                  unsigned short* oh, uint half, uint n_head, uint n_kv,
+                                  uint n_pos, uint kv_dim, float scale, uint n_tok,
+                                  const uint* sel, uint ratio, uint keep) {
+    const uint KS = HD / 2 + 4;
+    __shared__ uint kt[32 * KS];
+    __shared__ uint vt[VD * FA_VS];
+    __shared__ uint kept[FA_MASK_WORDS];
+    const uint N4 = HD / 4, LOADS = 32 * N4 / 128, V4 = VD / 4, VLOADS = 32 * V4 / 128;
+    const uint v0 = blockIdx.z * VD;
+    uint tid = threadIdx.x, g_n = n_head / n_kv, t0 = blockIdx.y * (64 / g_n);
+    uint t_end = min(t0 + 64 / g_n, n_tok), limit = n_pos + t_end - 1;
+    uint lane = tid % 32, warp = tid / 32, gi = lane / 4, gj = lane % 4;
+    uint kvh = blockIdx.x, head0 = kvh * g_n;
+    // Each of the block's tokens' kept blocks, a bit each, `words` a token.
+    uint words = ratio ? ((n_pos + n_tok) / ratio + 31) / 32 : 0;
+    if (ratio) {
+        uint ntb = t_end - t0;
+        for (uint w = tid; w < ntb * words; w += 128) kept[w] = 0;
+        __syncthreads();
+        for (uint tt = 0; tt < ntb; tt++) {
+            if ((n_pos + t0 + tt) / ratio <= keep) continue;
+            const uint* sb = sel + (ulong)(t0 + tt) * keep;
+            for (uint j = tid; j < keep; j += 128) atomicOr(&kept[tt * words + sb[j] / 32], 1u << sb[j] % 32);
+        }
+        __syncthreads();
+    }
+    // The warp's rows gi and gi + 8: token, positions seen (1 for rows past the last token,
+    // whose results are not written), and the query fragments of all of head_dim.
+    uint rt[2], vis[2], full[2];
+    uint qa[HD / 16][4];
+    #pragma unroll
+    for (uint h = 0; h < 2; h++) {
+        uint r = 16 * warp + gi + 8 * h;
+        rt[h] = t0 + r / g_n;
+        vis[h] = rt[h] < n_tok ? n_pos + rt[h] : 1;
+        full[h] = ratio && vis[h] / ratio > keep ? vis[h] - vis[h] % ratio : 0;
+        const float* qr = q + ((ulong)rt[h] * n_head + head0 + r % g_n) * HD;
+        #pragma unroll
+        for (uint k = 0; k < HD / 16; k++) {
+            float2 lo = make_float2(0, 0), hi = make_float2(0, 0);
+            if (rt[h] < n_tok) {
+                lo = *(const float2*)(qr + 16 * k + 2 * gj);
+                hi = *(const float2*)(qr + 16 * k + 8 + 2 * gj);
+            }
+            qa[k][h] = f2h(lo.x) | ((uint)f2h(lo.y) << 16);
+            qa[k][2 + h] = f2h(hi.x) | ((uint)f2h(hi.y) << 16);
+        }
+    }
+    // The last position any row of this warp sees: later steps are all masked for it.
+    uint w_last = t0 + (16 * warp + 15) / g_n;
+    uint w_vis = n_pos + min(w_last, n_tok - 1);
+    bool w_live = t0 + 16 * warp / g_n < n_tok;
+    float sl = scale * 1.4426950408889634f;  // exp(x) = exp2(x log2 e)
+    float m[2] = {NEG_INF, NEG_INF}, l[2] = {0, 0};
+    float acc[VD / 8][4];
+    #pragma unroll
+    for (uint o = 0; o < VD / 8; o++) acc[o][0] = acc[o][1] = acc[o][2] = acc[o][3] = 0;
+    unsigned short* vh = (unsigned short*)vt;
+    auto stage_k = [&](float4 r, uint i) {
+        uint p = i / N4, d = 4 * (i % N4);
+        kt[p * KS + d / 2] = f2h(r.x) | ((uint)f2h(r.y) << 16);
+        kt[p * KS + d / 2 + 1] = f2h(r.z) | ((uint)f2h(r.w) << 16);
+    };
+    auto stage_v = [&](float4 r, uint i) {
+        uint p = i / V4, d = 4 * (i % V4);
+        vh[d * 2 * FA_VS + p] = f2h(r.x);
+        vh[(d + 1) * 2 * FA_VS + p] = f2h(r.y);
+        vh[(d + 2) * 2 * FA_VS + p] = f2h(r.z);
+        vh[(d + 3) * 2 * FA_VS + p] = f2h(r.w);
+    };
+    auto load_k = [&](uint base, uint i) {
+        uint p = i / N4, d = 4 * (i % N4);
+        ulong at = (ulong)(base + p) * kv_dim + kvh * HD + d;
+        return base + p < limit ? *(const float4*)(kc + at) : make_float4(0, 0, 0, 0);
+    };
+    auto load_v = [&](uint base, uint i) {
+        uint p = i / V4, d = 4 * (i % V4);
+        ulong at = (ulong)(base + p) * kv_dim + kvh * HD + v0 + d;
+        return base + p < limit ? *(const float4*)(vc + at) : make_float4(0, 0, 0, 0);
+    };
+    for (uint base = 0; base < limit; base += 32) {
+        // A quarter of K's reads at a time, and V's: all of them would not fit in registers.
+        #pragma unroll
+        for (uint g = 0; g < 4; g++) {
+            float4 kr[LOADS / 4], vr[VLOADS / 4];
+            #pragma unroll
+            for (uint j = 0; j < LOADS / 4; j++) kr[j] = load_k(base, tid + (g * LOADS / 4 + j) * 128);
+            #pragma unroll
+            for (uint j = 0; j < VLOADS / 4; j++) vr[j] = load_v(base, tid + (g * VLOADS / 4 + j) * 128);
+            #pragma unroll
+            for (uint j = 0; j < LOADS / 4; j++) stage_k(kr[j], tid + (g * LOADS / 4 + j) * 128);
+            #pragma unroll
+            for (uint j = 0; j < VLOADS / 4; j++) stage_v(vr[j], tid + (g * VLOADS / 4 + j) * 128);
+        }
+        __syncthreads();
+        if (w_live && base < w_vis) {
+            float sc[4][4];
+            #pragma unroll
+            for (uint n = 0; n < 4; n++) sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0;
+            #pragma unroll
+            for (uint k = 0; k < HD / 16; k++) {
+                #pragma unroll
+                for (uint n = 0; n < 4; n++) {
+                    const uint* bp = kt + (8 * n + gi) * KS + 8 * k + gj;
+                    mma16_f16(qa[k], bp[0], bp[4], sc[n]);
+                }
+            }
+            float mx[2] = {NEG_INF, NEG_INF};
+            #pragma unroll
+            for (uint n = 0; n < 4; n++) {
+                #pragma unroll
+                for (uint e = 0; e < 4; e++) {
+                    uint h = e / 2, p = base + 8 * n + 2 * gj + e % 2;
+                    float v = p < vis[h] ? sc[n][e] * sl : NEG_INF;
+                    if (p < full[h]) {
+                        uint b = p / ratio, tl = rt[h] - t0;
+                        if (!(kept[tl * words + b / 32] >> (b % 32) & 1)) v = NEG_INF;
+                    }
+                    sc[n][e] = v;
+                    mx[h] = fmaxf(mx[h], v);
+                }
+            }
+            float corr[2];
+            #pragma unroll
+            for (uint h = 0; h < 2; h++) {
+                mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffff, mx[h], 1));
+                mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffff, mx[h], 2));
+                float mn = fmaxf(m[h], mx[h]);
+                // A masked row may have seen nothing yet: no rescaling then.
+                corr[h] = mn == NEG_INF ? 1.0f : exp2f(m[h] - mn);
+                m[h] = mn;
+                l[h] *= corr[h];
+            }
+            #pragma unroll
+            for (uint n = 0; n < 4; n++) {
+                #pragma unroll
+                for (uint e = 0; e < 4; e++) {
+                    float pe = sc[n][e] == NEG_INF ? 0.0f : exp2f(sc[n][e] - m[e / 2]);
+                    sc[n][e] = pe;
+                    l[e / 2] += pe;
+                }
+            }
+            #pragma unroll
+            for (uint o = 0; o < VD / 8; o++) {
+                acc[o][0] *= corr[0];
+                acc[o][1] *= corr[0];
+                acc[o][2] *= corr[1];
+                acc[o][3] *= corr[1];
+            }
+            #pragma unroll
+            for (uint kh = 0; kh < 2; kh++) {
+                uint a[4] = {
+                    f2h(sc[2 * kh][0]) | ((uint)f2h(sc[2 * kh][1]) << 16),
+                    f2h(sc[2 * kh][2]) | ((uint)f2h(sc[2 * kh][3]) << 16),
+                    f2h(sc[2 * kh + 1][0]) | ((uint)f2h(sc[2 * kh + 1][1]) << 16),
+                    f2h(sc[2 * kh + 1][2]) | ((uint)f2h(sc[2 * kh + 1][3]) << 16),
+                };
+                #pragma unroll
+                for (uint o = 0; o < VD / 8; o++) {
+                    const uint* bp = vt + (8 * o + gi) * FA_VS + 8 * kh + gj;
+                    mma16_f16(a, bp[0], bp[4], acc[o]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (uint h = 0; h < 2; h++) {
+        l[h] += __shfl_xor_sync(0xffffffff, l[h], 1);
+        l[h] += __shfl_xor_sync(0xffffffff, l[h], 2);
+    }
+    #pragma unroll
+    for (uint h = 0; h < 2; h++) {
+        uint r = 16 * warp + gi + 8 * h;
+        if (rt[h] >= n_tok) continue;
+        float inv = 1.0f / l[h];
+        ulong row = ((ulong)rt[h] * n_head + head0 + r % g_n) * HD;
+        #pragma unroll
+        for (uint o = 0; o < VD / 8; o++) {
+            #pragma unroll
+            for (uint e = 0; e < 2; e++) {
+                ulong at = row + v0 + 8 * o + 2 * gj + e;
+                float v = acc[o][2 * h + e] * inv;
+                out[at] = v;
+                if (half) oh[at] = f2h(v);
+            }
+        }
+    }
+}
+
+// Head size 256 (Qwen4), with its sparse attention's mask: half the values a block (grid z).
+extern "C" __global__ void __launch_bounds__(128) attn_flash_256(
+    const float* q, const float* kc, const float* vc, float* out, unsigned short* oh, uint half,
+    uint n_head, uint n_kv, uint n_pos, uint kv_dim, float scale, uint n_tok, const uint* sel,
+    uint ratio, uint keep) {
+    attn_flash_masked<256, 128>(q, kc, vc, out, oh, half, n_head, n_kv, n_pos, kv_dim, scale,
+                               n_tok, sel, ratio, keep);
+}
 // `delta_net` over a prompt chunk on bf16 tensor cores, llama.cpp's schedule (its
 // `gdn_single`): a block of 8 warps per (value head, DM_V of its state columns) takes the
 // tokens DM_C at a time, its part of the state held in the warps' accumulators throughout.
