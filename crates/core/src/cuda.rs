@@ -132,6 +132,8 @@ const GEMM_COLS: usize = 64;
 /// and the most parts [`gemm_parts`] splits a matrix's columns into.
 const GEMM_ADD_SHARED: usize = (128 + 128) * 36 * 4;
 const GEMM_PARTS_MAX: usize = 16;
+/// Most parts where none up to [`GEMM_PARTS_MAX`] fill the GPU ([`gemm_parts`]).
+const GEMM_PARTS_WIDE: usize = 32;
 /// Fewest blocks the GEMM's larger tile is used for.
 const GEMM_BLOCKS_MIN: usize = 256;
 /// Fewest tokens the f16 GEMM is used for.
@@ -1297,16 +1299,22 @@ impl<'a> Batch<'a> {
 /// three of these blocks as over four, half as long over two, and blocks past `room` run
 /// after the rest: so the count closest under an even number per multiprocessor, at least
 /// three quarters of it (128 or 256 blocks on its 108 multiprocessors lost to the smaller
-/// tile; 192, 336 and 384 beat it by 8-40%).
+/// tile; 192, 336 and 384 beat it by 8-40%). Where no count up to [`GEMM_PARTS_MAX`] does, up
+/// to [`GEMM_PARTS_WIDE`] of at least four steps each: Qwen4's 260 x 8192 stream mixing by
+/// 512 tokens is 12 tiles, which took the 64-row tile in 40 blocks.
 fn gemm_parts(rows: usize, cols: usize, n_tok: usize, sms: usize, room: usize) -> Option<usize> {
     let (tr, tt, _) = GEMM_TILES[2];
     let tiles = rows.div_ceil(tr) * n_tok.div_ceil(tt);
-    (1..=(cols / GEMM_COLS).min(GEMM_PARTS_MAX))
-        .map(|p| (p, tiles * p))
-        .filter(|&(_, b)| b <= room && gemm_fills(b, sms))
-        // The fullest, and of equals the fewest parts.
-        .min_by(|&(p, b), &(q, c)| (c * gemm_full(b, sms), p).cmp(&(b * gemm_full(c, sms), q)))
-        .map(|(p, _)| p)
+    let best = |parts: std::ops::RangeInclusive<usize>| {
+        parts
+            .map(|p| (p, tiles * p))
+            .filter(|&(_, b)| b <= room && gemm_fills(b, sms))
+            // The fullest, and of equals the fewest parts.
+            .min_by(|&(p, b), &(q, c)| (c * gemm_full(b, sms), p).cmp(&(b * gemm_full(c, sms), q)))
+            .map(|(p, _)| p)
+    };
+    let wide = (cols / (4 * GEMM_COLS)).min(GEMM_PARTS_WIDE);
+    best(1..=(cols / GEMM_COLS).min(GEMM_PARTS_MAX)).or_else(|| best(GEMM_PARTS_MAX + 1..=wide))
 }
 
 /// How many parts the int8 tensor-core matmul splits the columns into: enough for four
@@ -3778,6 +3786,19 @@ impl<'a> Batch<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 128x128 GEMM tile's column parts on an RTX 5090 (170 multiprocessors, 2 blocks
+    /// each): more than [`GEMM_PARTS_MAX`] only where no fewer fill it.
+    #[test]
+    fn gemm_parts_go_wide_only_where_few_cannot_fill() {
+        let (sms, room) = (170, 340);
+        // Qwen4's stream mixing: 12 tiles by 512 tokens, 336 blocks in 28 parts.
+        assert_eq!(gemm_parts(260, 8192, 512, sms, room), Some(28));
+        // Its other matrix fills the GPU in one part.
+        assert_eq!(gemm_parts(8192, 256, 512, sms, room), Some(1));
+        // At most 8192 / 256 parts.
+        assert_eq!(gemm_parts(128, 2048, 128, sms, room), None);
+    }
 
     /// The int8 matmul, and the int8 matvec (under 8 tokens; Q4_K's takes up to 4 tokens a pass,
     /// so 5 is a pass and a token and 3 a pass partly filled), against the f32 ones over the same
