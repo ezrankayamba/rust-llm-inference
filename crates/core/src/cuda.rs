@@ -24,7 +24,9 @@ const ATTN_TILED_MIN: u32 = 8;
 /// Grid rows (matrices or tokens of one launch) from which the Q4_K int8 matvec reads 4
 /// super-blocks a step, not 8: see `mvq_q4_k_step8` in cuda.cu.
 const MVQ_MANY: usize = 32;
-/// f32/f16 matvecs of at most this many rows run a block per row (see `MATVEC` in cuda.cu).
+/// f32/f16 matvecs of at most this many rows run a block per row (see `MATVEC` in cuda.cu), as
+/// do those of any type whose blocks of `MATVEC_ROWS_PER_BLOCK` rows would leave
+/// multiprocessors idle.
 const MATVEC_WIDE_ROWS: usize = 256;
 const REDUCE_THREADS: u32 = 1024;
 /// Downloads of at least this many f32s go through page-locked memory.
@@ -2530,8 +2532,9 @@ impl<'a> Batch<'a> {
             .arg(&ys)
             .arg(&scale);
         // A small f32 matrix (a MoE router) gets a block of 8 warps per row: see MATVEC.
-        let wide = matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
-            && rows <= MATVEC_WIDE_ROWS;
+        let wide = (matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
+            && rows <= MATVEC_WIDE_ROWS)
+            || rows.div_ceil(MATVEC_ROWS_PER_BLOCK) * n < self.gpu.gemm_room.0;
         let cfg = if wide {
             grid2(rows, n, 256)
         } else {
@@ -3987,6 +3990,48 @@ mod tests {
                 err < 0.01 * size,
                 "{ty:?}, {n} tokens: rms error {err} against rms {size}"
             );
+        }
+    }
+
+    /// The f32 matvec of a quantized matrix against the CPU's dot, both with a block per row
+    /// (few rows) and four rows a block, over columns past the last whole 256. Needs an NVIDIA
+    /// GPU.
+    #[test]
+    fn quantized_matvec_matches_cpu_with_a_block_per_row_or_four() {
+        let cols = 8192 + 64;
+        for ty in [GgmlType::Q8_0, GgmlType::Q4_0] {
+            for rows in [260, 2000] {
+                let mut seed = 7u32;
+                let mut next = move || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / 8388608.0 - 1.0
+                };
+                let wf: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+                let w = match ty {
+                    GgmlType::Q8_0 => crate::quant::quantize_q8_0(&wf),
+                    _ => crate::quant::quantize_q4_0(&wf),
+                };
+                let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+                let rb = ty.row_bytes(cols);
+                let want: Vec<f32> = w
+                    .chunks_exact(rb)
+                    .map(|r| crate::quant::dot_row(ty, r, &x))
+                    .collect();
+
+                let gpu = Gpu::new(&w, &[(0, w.len())]).expect("CUDA device");
+                let (xb, y) = (gpu.upload(&x), gpu.alloc(rows));
+                let mut b = gpu.batch();
+                b.matvec(ty, rows, cols, 0, At(&xb, 0), At(&y, 0));
+                b.finish();
+                let mut got = vec![0f32; rows];
+                gpu.read(&y, &mut got);
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() < 1e-3 * (1.0 + w.abs()),
+                        "{ty:?} {rows} rows, row {i}: {g} against {w}"
+                    );
+                }
+            }
         }
     }
 

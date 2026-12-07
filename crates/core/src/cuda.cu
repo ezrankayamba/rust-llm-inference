@@ -300,22 +300,36 @@ __device__ inline float sb_nvfp4(const uchar* b, const float* x, uint lane) {
 }
 
 // SB_BYTES is the size of 256 weights. Columns past the last whole 256 (a 32-weight format
-// can have some) go one weight per lane, as in MATVEC.
+// can have some) go one weight per lane, as in MATVEC. A block of 256 threads takes one row,
+// as in MATVEC: a matrix of few rows (Qwen4's 260 x 8192 stream mixing) in blocks of 4 left
+// most multiprocessors idle.
 #define MATVEC_SB(NAME, SB, SB_BYTES, WT)                                                      \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const float* x, ulong x_off,      \
                                 float* y, ulong y_off, uint rows, uint cols, uint row_bytes,   \
                                 const uint* ids, ulong id_stride, uint x_stride,               \
                                 uint x_div, uint y_stride, float scale) {                      \
-    uint row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / 32;                                 \
-    uint lane = threadIdx.x % 32;                                                              \
+    __shared__ float red[8];                                                                   \
+    uint warp = threadIdx.x / 32, lane = threadIdx.x % 32;                                     \
+    bool wide = blockDim.x > ROWS_PER_BLOCK * 32;                                              \
+    uint row = wide ? blockIdx.x : blockIdx.x * ROWS_PER_BLOCK + warp;                         \
+    uint c0 = wide ? warp : 0, step = wide ? 8 : 1;                                            \
     if (row >= rows) return;                                                                   \
     uint e = blockIdx.y;                                                                       \
     const uchar* r = w + w_off + (ulong)ids[e] * id_stride + (ulong)row * row_bytes;           \
     const float* xs = x + x_off + (ulong)(e / x_div) * x_stride;                               \
     float acc = 0;                                                                             \
-    for (uint c = 0; c < cols / 256; c++) acc += SB(r + c * SB_BYTES, xs + c * 256, lane);     \
-    for (uint c = cols / 256 * 8; c < cols / 32; c++) acc += WT(r, c, lane) * xs[c * 32 + lane]; \
+    for (uint c = c0; c < cols / 256; c += step)                                               \
+        acc += SB(r + c * SB_BYTES, xs + c * 256, lane);                                       \
+    for (uint c = cols / 256 * 8 + c0; c < cols / 32; c += step)                               \
+        acc += WT(r, c, lane) * xs[c * 32 + lane];                                             \
     acc = warp_sum(acc);                                                                       \
+    if (wide) {                                                                                \
+        if (lane == 0) red[warp] = acc;                                                        \
+        __syncthreads();                                                                       \
+        acc = 0;                                                                               \
+        for (uint i = 0; i < 8; i++) acc += red[i];                                            \
+        if (warp) return;                                                                      \
+    }                                                                                          \
     if (lane == 0) y[y_off + (ulong)e * y_stride + row] = acc * scale;                         \
 }
 
