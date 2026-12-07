@@ -1034,6 +1034,8 @@ pub struct Graph {
     nodes: Vec<sys::CUgraphNode>,
     params: Vec<sys::CUDA_KERNEL_NODE_PARAMS>,
     recs: Vec<Rec>,
+    /// The key of the pass [`Gpu::prepare_graph`] made the graph match, until another walk.
+    ready: Option<(u64, u64)>,
 }
 
 // SAFETY: the handles are only used through `Gpu::run_graph`, on the context's stream; the
@@ -1077,25 +1079,15 @@ impl Gpu {
     /// run twice and must do nothing but queue launches.
     pub fn run_graph(&self, slot: &mut Option<Graph>, f: impl Fn(&mut Batch<'_>)) {
         let stream = self.stream.cu_stream();
-        if let Some(g) = slot {
-            let mut b = Batch {
-                gpu: self,
-                mode: Mode::Replay(g, 0),
-                fp4_acts: false,
-            };
-            f(&mut b);
-            let Mode::Replay(g, next) = b.mode else {
-                unreachable!()
-            };
-            if next == g.recs.len() {
-                // SAFETY: the graph is live and was captured on this stream.
-                unsafe { sys::cuGraphLaunch(g.exec, stream) }
-                    .result()
-                    .expect("CUDA graph launch failed");
-                return;
-            }
-            *slot = None;
+        if self.walk(slot, &f) {
+            let g = slot.as_ref().expect("walked");
+            // SAFETY: the graph is live and was captured on this stream.
+            unsafe { sys::cuGraphLaunch(g.exec, stream) }
+                .result()
+                .expect("CUDA graph launch failed");
+            return;
         }
+        *slot = None;
         let (mut graph, mut exec) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: the stream is live, and capture ends before the graph is used.
         unsafe {
@@ -1168,11 +1160,63 @@ impl Gpu {
             nodes,
             params,
             recs,
+            ready: None,
         });
         // SAFETY: as above.
         unsafe { sys::cuGraphLaunch(g.exec, stream) }
             .result()
             .expect("CUDA graph launch failed");
+    }
+
+    /// Compares the launches `f` makes with the graph in `slot`, updating those whose grid or
+    /// arguments changed: true when the graph now makes them all.
+    fn walk(&self, slot: &mut Option<Graph>, f: impl Fn(&mut Batch<'_>)) -> bool {
+        let Some(g) = slot else {
+            return false;
+        };
+        g.ready = None;
+        let mut b = Batch {
+            gpu: self,
+            mode: Mode::Replay(g, 0),
+            fp4_acts: false,
+        };
+        f(&mut b);
+        let Mode::Replay(g, next) = b.mode else {
+            unreachable!()
+        };
+        next == g.recs.len()
+    }
+
+    /// Makes the graph in `slot` the launches `f` makes, as [`Gpu::run_graph`] would, without
+    /// launching it, for a later [`Gpu::launch_prepared`] with the same `key`. Launches of the
+    /// graph already queued keep what they were launched with, so a pass can be prepared while
+    /// the one before it runs: its CPU time is then off the GPU's path. False (nothing to
+    /// launch later) when there is no graph or `f` makes other launches than it holds.
+    pub fn prepare_graph(
+        &self,
+        slot: &mut Option<Graph>,
+        key: (u64, u64),
+        f: impl Fn(&mut Batch<'_>),
+    ) -> bool {
+        let ok = self.walk(slot, f);
+        if let Some(g) = slot.as_mut().filter(|_| ok) {
+            g.ready = Some(key);
+        }
+        ok
+    }
+
+    /// Launches the graph in `slot` if [`Gpu::prepare_graph`] made it ready under `key` and no
+    /// walk has changed it since.
+    pub fn launch_prepared(&self, slot: &mut Option<Graph>, key: (u64, u64)) -> bool {
+        let Some(g) = slot.as_mut().filter(|g| g.ready == Some(key)) else {
+            return false;
+        };
+        g.ready = None;
+        // SAFETY: the graph is live and was captured on this stream.
+        unsafe { sys::cuGraphLaunch(g.exec, self.stream.cu_stream()) }
+            .result()
+            .expect("CUDA graph launch failed");
+        true
     }
 
     /// Waits for all queued work.
@@ -4771,6 +4815,33 @@ mod tests {
             gpu.read(&buf, &mut out);
             assert_eq!(out, data[..len], "len {len}");
         }
+    }
+
+    /// A prepared graph launches with the arguments it was prepared with, while a launch of it
+    /// queued before keeps its own; another key, or a walk since, launches nothing. Needs an
+    /// NVIDIA GPU, so CI doesn't run it.
+    #[test]
+    fn prepared_graph_launches_its_new_arguments() {
+        let gpu = Gpu::new(&[0; 256], &[(0, 256)]).expect("CUDA device");
+        let n = 1000;
+        let x: Vec<f32> = (0..n).map(|i| i as f32).collect();
+        let (y, xb) = (gpu.upload(&vec![0.0; n]), gpu.upload(&x));
+        let (yr, xr) = (&y, &xb);
+        let pass = |alpha: f32| move |b: &mut Batch<'_>| b.axpy(At(yr, 0), At(xr, 0), alpha, n);
+        let mut slot = None;
+        gpu.run_graph(&mut slot, pass(1.0)); // captured
+        gpu.run_graph(&mut slot, pass(1.0)); // replayed, queued as alpha is changed
+        assert!(gpu.prepare_graph(&mut slot, (7, 3), pass(2.0)));
+        assert!(!gpu.launch_prepared(&mut slot, (7, 4)));
+        assert!(gpu.launch_prepared(&mut slot, (7, 3)));
+        assert!(!gpu.launch_prepared(&mut slot, (7, 3)), "launched once");
+        assert!(gpu.prepare_graph(&mut slot, (7, 5), pass(4.0)));
+        gpu.run_graph(&mut slot, pass(8.0));
+        assert!(!gpu.launch_prepared(&mut slot, (7, 5)), "walked since");
+        let mut got = vec![0.0; n];
+        gpu.read(&y, &mut got);
+        let want: Vec<f32> = x.iter().map(|v| v * (1.0 + 1.0 + 2.0 + 8.0)).collect();
+        assert_eq!(got, want);
     }
 
     /// One token's attention past [`ATTN_PART_MIN`] positions (split over blocks and merged)

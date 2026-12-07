@@ -25,6 +25,7 @@ use rli_core::cuda::{
 };
 use std::any::Any;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 enum Mixer4 {
     Delta {
@@ -167,6 +168,9 @@ pub(super) struct State4 {
     ple_tail: Option<GpuBuf>,
     /// Positions taken in.
     done: usize,
+    /// This session among those sharing the graphs: a prepared graph is launched only for
+    /// the session and position it was prepared for.
+    id: u64,
     /// Copies of the recurrent buffers at earlier positions, oldest first, each one buffer in
     /// VRAM holding them in `recurrent`'s order. Copied to the host, a checkpoint (61 reads of
     /// 63 MB on Qwen4-35B-A3B) left the GPU idle for 35 ms, a third of a 512-token prompt.
@@ -273,6 +277,10 @@ pub(super) fn new_state(cu: &Cuda, max_ctx: usize) -> State4 {
         scores: None,
         ple_tail: ple_tail.map(|p| cu.gpu.alloc(p.tail)),
         done: 0,
+        id: {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        },
         checkpoints: Vec::new(),
     }
 }
@@ -395,6 +403,17 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
     })
 }
 
+/// The indexer's scores a pass of `n` tokens at `pos` needs: a row per token and block for
+/// the layers whose queries pick blocks.
+fn score_len(st: &State4, q: &Config4, pos: usize, n: usize) -> usize {
+    let need = pos + n;
+    (st.index.iter().enumerate())
+        .filter(|(l, ix)| ix.is_some() && need / q.ratio[*l] > q.top_k / q.ratio[*l])
+        .map(|(l, _)| n * (need / q.ratio[l]))
+        .max()
+        .unwrap_or(0)
+}
+
 /// [`crate::model::Accelerator::forward_streams`].
 pub(super) fn forward(
     cu: &Cuda,
@@ -421,22 +440,20 @@ pub(super) fn forward(
         pos + n - 1,
         st.kv.max_ctx
     );
-    // The indexer's scores, for the layers whose queries pick blocks.
-    let need = pos + n;
-    let scores = (st.index.iter().enumerate())
-        .filter(|(l, ix)| ix.is_some() && need / q.ratio[*l] > q.top_k / q.ratio[*l])
-        .map(|(l, _)| n * (need / q.ratio[l]))
-        .max()
-        .unwrap_or(0);
+    // Whether a buffer the pass reads is new, so that a graph prepared for it is not.
+    let mut fresh = false;
+    let scores = score_len(st, q, pos, n);
     let have = st.scores.as_ref().map_or(0, |s| s.len());
     if have < scores {
         st.scores = Some(cu.gpu.alloc(scores.max(2 * have)));
+        fresh = true;
     }
     // A chunk's attention scores, as `Cuda::forward_batch` sizes them.
     let per_token = c.n_head * st.kv.max_ctx;
     let score_rows = (SCORE_BUDGET / per_token).clamp(1, n);
     if st.kv.scores.len() < score_rows * per_token {
         st.kv.scores = cu.gpu.alloc(score_rows * per_token);
+        fresh = true;
     }
     let vocab = model.output.rows;
     let logits = logits.filter(|_| cu.covers_all);
@@ -446,10 +463,12 @@ pub(super) fn forward(
         let cap = guard.as_ref().map_or(n, |(_, bf)| n.max(bf.cap));
         let s = Scratch::new(&cu.gpu, c, cu.sizes, 0, cap);
         *guard = Some((s, Bufs::new(&cu.gpu, model, q, cap)));
+        fresh = true;
     }
     let (s, bf) = guard.as_mut().expect("allocated above");
     if s.logits.len() < rows * vocab {
         s.logits = cu.gpu.alloc(rows * vocab);
+        fresh = true;
     }
     cu.gpu.write(&mut bf.x, xs);
     if let Some(e) = ple {
@@ -471,7 +490,19 @@ pub(super) fn forward(
     let profiling = rli_core::cuda::profiling();
     if n == 1 && rows <= 1 && !profiling {
         let mut graphs = q4.graphs.lock().unwrap_or_else(|p| p.into_inner());
-        cu.gpu.run_graph(&mut graphs[rows], queue);
+        let g = &mut graphs[rows];
+        if fresh || !cu.gpu.launch_prepared(g, (st.id, pos as u64)) {
+            cu.gpu.run_graph(g, queue);
+        }
+        // The next token's walk (202 us on Qwen4-35B-A3B), while this one runs: it would
+        // leave the GPU idle before that token's launch. Not when that token is the last
+        // the cache holds or will need a larger score buffer.
+        let next = pos + 1;
+        let room = st.scores.as_ref().map_or(0, |s| s.len());
+        if next < st.kv.max_ctx && score_len(st, q, next, 1) <= room {
+            let ahead = |b: &mut Batch<'_>| run(b, q4, model, st, s, bf, 1, next, rows);
+            cu.gpu.prepare_graph(g, (st.id, next as u64), ahead);
+        }
     } else if let Some((g, seen)) = at.map(|i| &mut chunk_graphs[i].1)
         && std::mem::replace(seen, true)
         && !profiling
