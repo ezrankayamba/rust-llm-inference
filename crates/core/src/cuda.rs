@@ -305,6 +305,11 @@ impl Blocks {
 /// Positions a block of [`Batch::attention_sparse`] scores at a time (`SPARSE_CHUNK`), and its
 /// threads.
 const SPARSE_CHUNK: usize = 256;
+/// Pairs a tile of `mmk_q4_k_glu32` (`MMK_GLU_T` in cuda.cu), and its shared memory: 128
+/// rows of gate and of up at `MK_S` words each, the tile's pairs, and four scales and four
+/// minima a weight row and four scales and sums a pair.
+const MMK_GLU_T: usize = 32;
+const MMK_GLU_SHARED: usize = 4 * ((256 + MMK_GLU_T) * 36 + 2 * 256 * 4 + 2 * MMK_GLU_T * 4);
 /// The head size and state columns a block of `delta_mma` takes (`DM_D`, `DM_V` in cuda.cu).
 const DM_D: usize = 128;
 const DM_V: usize = 32;
@@ -442,6 +447,8 @@ pub struct Gpu {
     attn_flash: Vec<(u32, CudaFunction)>,
     /// DeltaNet over prompt chunks on bf16 tensor cores, with the lean kernels.
     delta_mma: Option<CudaFunction>,
+    /// Q4_K experts' gate and up with their SwiGLU in one kernel, with the lean kernels.
+    mmk_glu: Option<CudaFunction>,
     /// NVFP4 on FP4 tensor cores (the compute_120a compile): `quant_fp4` and `mmf_nvfp4`.
     fp4: Option<(CudaFunction, CudaFunction)>,
     other: Vec<(&'static str, CudaFunction)>,
@@ -524,6 +531,7 @@ impl Gpu {
         let (mut mmk, mut mmk_id) = (Vec::new(), Vec::new());
         let mut attn_flash = Vec::new();
         let mut delta_mma = None;
+        let mut mmk_glu = None;
         if mma && lean {
             let opts = cudarc::nvrtc::CompileOptions {
                 arch: Some("compute_80"),
@@ -542,6 +550,16 @@ impl Gpu {
                     let n = format!("mmk_{name}_id{tt}");
                     mmk_id.push((t, tt, module.load_function(&n).map_err(err(&n))?));
                 }
+            }
+            // RLI_CUDA_GLU=0 keeps experts' gate and up as two matmuls and a swiglu.
+            if std::env::var("RLI_CUDA_GLU").as_deref() != Ok("0") {
+                let f = module.load_function("mmk_q4_k_glu32");
+                let f = f.map_err(err("mmk_q4_k_glu32"))?;
+                let attr =
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+                f.set_attribute(attr, MMK_GLU_SHARED as i32)
+                    .map_err(err("mmk_q4_k_glu32 shared memory"))?;
+                mmk_glu = Some(f);
             }
             for (t, name) in [(GgmlType::NVFP4, "nvfp4"), (GgmlType::Q8_0, "q8_0")] {
                 for tt in MMK_TOKENS {
@@ -772,6 +790,7 @@ impl Gpu {
             attn_half,
             attn_flash,
             delta_mma,
+            mmk_glu,
             fp4,
             gemm_id,
             other,
@@ -1845,6 +1864,78 @@ impl<'a> Batch<'a> {
             && cols.is_multiple_of(128)
             && stride.is_multiple_of(16)
             && self.gpu.has_int8(ty, cols, offset)
+    }
+
+    /// Whether [`Batch::matmul_q_glu_id`] takes stacks of gate and up matrices of `ty` at byte
+    /// offsets `gate` and `up` of the model file, `stride` bytes between experts.
+    pub fn has_glu_id(
+        &self,
+        ty: GgmlType,
+        cols: usize,
+        (gate, up): (usize, usize),
+        stride: usize,
+    ) -> bool {
+        self.gpu.mmk_glu.is_some()
+            && ty == GgmlType::Q4_K
+            && self.has_lean_id(ty, cols, gate, stride)
+            && self.has_lean_id(ty, cols, up, stride)
+    }
+
+    /// `silu(gate x) * up x` for each pair of the grouping [`Batch::moe_group`] made, where
+    /// [`Batch::has_glu_id`]: [`Batch::matmul_q_id`] of both stacks and [`Batch::swiglu`] in
+    /// one launch. Row `i` of `y` (rows of `rows`) is for row `i / x_div` of `xq`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_q_glu_id(
+        &mut self,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        (gate, up): (usize, usize),
+        stride: usize,
+        n_stack: usize,
+        (perm, start): (&GpuIds, &GpuIds),
+        xq: &GpuQ,
+        x_div: usize,
+        y: At<'_>,
+        n: usize,
+    ) {
+        assert!(self.has_glu_id(ty, cols, (gate, up), stride) && rows > 0 && n > 0 && x_div > 0);
+        assert!(
+            perm.0.len() >= n
+                && start.0.len() > n_stack
+                && xq.q.len() * 4 >= ((n - 1) / x_div + 1) * cols
+                && y.1 + n * rows <= y.0.len(),
+            "matmul buffer too small"
+        );
+        let row_bytes = ty.row_bytes(cols);
+        let span = (n_stack - 1) * stride + rows * row_bytes;
+        let g_off = self.gpu.device_offset(gate, span) as u64;
+        let u_off = self.gpu.device_offset(up, span) as u64;
+        let f = self.gpu.mmk_glu.as_ref().expect("checked by has_glu_id");
+        let (stride, xd, y_off) = (stride as u64, x_div as u32, y.1 as u64);
+        let (rows_u, cols_u, rb) = (rows as u32, cols as u32, row_bytes as u32);
+        let mut a = self.call(f);
+        a.arg(&self.gpu.weights)
+            .arg(&g_off)
+            .arg(&u_off)
+            .arg(&stride)
+            .arg(&perm.0)
+            .arg(&start.0)
+            .arg(&xq.q)
+            .arg(&xq.d)
+            .arg(&xq.s)
+            .arg(&xd)
+            .arg(&y.0.0)
+            .arg(&y_off)
+            .arg(&rows_u)
+            .arg(&cols_u)
+            .arg(&rb);
+        // Twice the average pairs an expert in tiles of 32, dealt to that many blocks.
+        let parts = (2 * n).div_ceil(MMK_GLU_T * n_stack).clamp(1, 8);
+        let mut cfg = grid2(rows.div_ceil(128), n_stack, 256);
+        cfg.grid_dim.2 = parts as u32;
+        cfg.shared_mem_bytes = MMK_GLU_SHARED as u32;
+        self.launch(a, cfg);
     }
 
     /// Whether [`Batch::gemm_id`] takes a stack of `ty` matrices of `cols` columns at byte
@@ -4129,6 +4220,106 @@ mod tests {
                 let gate_w = 1.0 / (1.0 + (-gate[t]).exp());
                 assert!((got_w[t * (k + 1) + k] - gate_w).abs() < 1e-6);
             }
+        }
+    }
+
+    /// Experts' gate and up with their SwiGLU in one kernel against two grouped matmuls and
+    /// `swiglu`: the same arithmetic. Tiles of pairs whole, partial and several to an expert,
+    /// experts with none, a last row tile partly filled. Needs an NVIDIA GPU with the lean
+    /// kernels.
+    #[test]
+    fn glu_id_matches_gate_up_and_swiglu() {
+        let (ty, rows, cols, ne, k) = (GgmlType::Q4_K, 200, 512, 7, 3);
+        for n_tok in [90, 9] {
+            let mut seed = 5u32;
+            let mut next = move || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed >> 8
+            };
+            let stride = rows * ty.row_bytes(cols);
+            let mut w: Vec<u8> = (0..2 * ne * stride).map(|_| next() as u8).collect();
+            for block in w.chunks_exact_mut(ty.block_bytes()) {
+                for i in [0, 2] {
+                    block[i + 1] = 0x24 | (block[i + 1] & 3); // an f16 in [2^-6, 2^-5)
+                }
+            }
+            let x: Vec<f32> = (0..n_tok * cols)
+                .map(|_| next() as f32 / 8388608.0 - 1.0)
+                .collect();
+            let n = n_tok * k;
+            let ids: Vec<u32> = (0..n)
+                .map(|_| if next() % 4 == 0 { next() % 5 } else { 2 })
+                .collect();
+            let gpu = Gpu::new(&w, &[(0, w.len())]).expect("CUDA device");
+            let (gate, up) = (0, ne * stride);
+            let mut b = gpu.batch();
+            if !b.has_glu_id(ty, cols, (gate, up), stride) {
+                return;
+            }
+            let ids = GpuIds(gpu.stream.clone_htod(&ids).expect("upload"));
+            let (perm, start) = (gpu.alloc_ids(n), gpu.alloc_ids(ne + 1));
+            let (xb, xq) = (gpu.upload(&x), gpu.alloc_q(n_tok * cols));
+            let (yg, yu, y) = (
+                gpu.alloc(n * rows),
+                gpu.alloc(n * rows),
+                gpu.alloc(n * rows),
+            );
+            b.quantize(At(&xb, 0), n_tok * cols, &xq);
+            b.moe_group(&ids, &perm, &start, n, ne);
+            let groups = (&perm, &start);
+            b.matmul_q_id(
+                ty,
+                rows,
+                cols,
+                gate,
+                stride,
+                ne,
+                groups,
+                &xq,
+                k,
+                At(&yg, 0),
+                n,
+            );
+            b.matmul_q_id(
+                ty,
+                rows,
+                cols,
+                up,
+                stride,
+                ne,
+                groups,
+                &xq,
+                k,
+                At(&yu, 0),
+                n,
+            );
+            b.swiglu(At(&yg, 0), At(&yu, 0), n * rows, None, None);
+            b.matmul_q_glu_id(
+                ty,
+                rows,
+                cols,
+                (gate, up),
+                stride,
+                ne,
+                groups,
+                &xq,
+                k,
+                At(&y, 0),
+                n,
+            );
+            b.finish();
+            let (mut want, mut got) = (vec![0f32; n * rows], vec![0f32; n * rows]);
+            gpu.read(&yg, &mut want);
+            gpu.read(&y, &mut got);
+            let largest = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = want
+                .iter()
+                .zip(&got)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                largest > 0.0 && err < 1e-4 * largest,
+                "{n_tok} tokens: {err} of {largest}"
+            );
         }
     }
 
