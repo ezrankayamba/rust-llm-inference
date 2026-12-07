@@ -1904,7 +1904,11 @@ impl<'a> Batch<'a> {
             .arg(&rows_u)
             .arg(&cols_u)
             .arg(&rb);
-        self.launch(a, grid2(rows.div_ceil(128), n_stack, 256));
+        // Twice the average pairs an expert in tiles of 16, dealt to that many blocks.
+        let parts = (2 * n).div_ceil(16 * n_stack).clamp(1, 8);
+        let mut cfg = grid2(rows.div_ceil(128), n_stack, 256);
+        cfg.grid_dim.2 = parts as u32;
+        self.launch(a, cfg);
     }
 
     /// Whether [`Batch::gemm_id`] takes a stack of `ty` matrices of `cols` columns at byte

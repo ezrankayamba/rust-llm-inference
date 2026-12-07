@@ -1761,6 +1761,8 @@ MATMUL_MMK(mmk_q8_0_t128, MMK_SIG, MMK_PRE, 0, 128, 2, 2, 1)
 // barrier of the matrices one at a time, the pairs staged once for both, no swiglu launch: an
 // expert of few pairs waited on its barriers (ncu: 6 cycles an instruction, 20-29% compute,
 // 32-43% DRAM). 47.9 KB of shared memory, under the 48 KB a static declaration may take.
+// An expert's tiles of pairs are dealt to gridDim.z blocks: one block taking all of a busy
+// expert's 16 at a time left the rest of the GPU waiting on it (8-10% slower than 64 a block).
 extern "C" __global__ void __launch_bounds__(256) mmk_q4_k_glu16(
     const uchar* w, ulong g_off, ulong u_off, ulong stride, const uint* perm, const uint* start,
     const uint* xq, const float* xd, const float* xs, uint x_div, float* y, ulong y_off,
@@ -1784,7 +1786,7 @@ extern "C" __global__ void __launch_bounds__(256) mmk_q4_k_glu16(
     // Warps 0-3 stage the pairs: 8 lanes a pair, 16 bytes each.
     bool stager = warp < 4;
     uint ts_row = warp * 4 + lane / 8;
-    for (uint t0 = 0; t0 < np; t0 += 16) {
+    for (uint t0 = 16 * blockIdx.z; t0 < np; t0 += 16 * gridDim.z) {
         uint last = np - 1 - t0;
         const uint* xp = xq;
         const float *dp = xd, *sp = xs;
