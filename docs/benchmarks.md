@@ -3,6 +3,43 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: small GEMMs in parts; three tries that did not gain (RTX 5090)
+
+Nsight on main (7c923fb), a 512-token pass: 46.3 ms against llama.cpp's 43.5, both 98% busy.
+Gate and up of the experts 11.4 ms (2 launches a layer, 143 us each) against llama.cpp's 8.6
+(one launch, 215 us, its SwiGLU in it); down 4.5 against 5.6; the small BF16 and F32 matmuls
+4.9 against 2.6; DeltaNet 3.9 against 3.0; the Q8_0 matmuls level at 9.7.
+
+Kept: a product whose smallest GEMM tiles are fewer than the multiprocessors takes its columns
+in parts (one per 64-column step, up to `GEMM_PARTS_WIDE`). The router (256 rows by 2048, 512
+tokens) had run as 32 blocks and DeltaNet's beta and alpha (64 rows) as 8, 27 us each.
+`bench --gpu-layers 999 --tg 0`, tok/s, alternating over 2 rounds (50 x pp512, 10 x pp4096;
+the GEMM and Qwen4 GPU tests pass):
+
+| | pp512 before | after | pp4096 before | after |
+|---|---:|---:|---:|---:|
+| small GEMMs in parts | 9552, 9563 | 9734, 9832 | 8461, 8486 | 8625, 8625 |
+
+Tried and dropped, each against the build before it:
+
+- The experts' gate, up and SwiGLU as one kernel (`mmk_q4_k_glu16`: 128 rows of each matrix
+  and 16 pairs a block, the pairs staged once for both; ncu had our expert kernel at 6 cycles
+  an instruction, 20-29% compute, 32-43% DRAM, one block a multiprocessor). With an expert's
+  tiles in one block, pp512 9554, 9579 -> 8773, 8734; dealt to two blocks, 9575, 9520 ->
+  9173, 9225. Nsight: 345 us a layer against the two launches' 286: at 16 pairs a tile a
+  typical expert's weights are read by two blocks. 32 a tile needs more than the 48 KB of
+  shared memory a static declaration may take. Branch `pp-b1`.
+- DeltaNet's next chunk read into registers while this one computes: pp512 9736, 9832 ->
+  9738, 9852 (level).
+- DeltaNet's q, k and state split into bf16 pairs once a chunk instead of per product: ncu
+  44.3 M -> 37.1 M instructions (llama.cpp's `gdn_single` 31.2 M) and 394 k -> 393 k cycles;
+  pp512 9751, 9782 -> 9787, 9743 (level). The kernel waits on its chain of dependent steps:
+  0.22 eligible warps a scheduler, 10.7 cycles an instruction, 128 blocks on 170
+  multiprocessors. Branch `pp-c3`.
+
+Against llama.cpp's fast phase in the entry below (~10200 tok/s pp512, ~9250 pp4096): pp512
+~0.96, pp4096 ~0.93, from these numbers (not an alternated run).
+
 ## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: shared gate, DeltaNet and router on tensor cores (RTX 5090)
 
 Nsight put a 512-token pass at 58.1 ms against llama.cpp's 43.5, both GPUs 98-99% busy, so the
