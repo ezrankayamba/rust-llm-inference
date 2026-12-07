@@ -456,6 +456,19 @@ pub struct Gpu {
     name: String,
 }
 
+/// Compiles `SOURCE` on a thread of its own with a large stack. NVRTC recurses deeply: at
+/// 0398a34 a compile needed 512-768 KB of stack, and with `matvec_q8_0`'s unrolled steps over
+/// 1 MB, the whole of a Windows main thread's, where the binaries overflowed at startup.
+fn compile(opts: cudarc::nvrtc::CompileOptions, what: &str) -> Result<cudarc::nvrtc::Ptx, String> {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || cudarc::nvrtc::compile_ptx_with_opts(SOURCE, opts))
+        .map_err(|e| format!("CUDA {what} compile thread: {e}"))?
+        .join()
+        .map_err(|_| format!("CUDA {what} compile panicked"))?
+        .map_err(|e| format!("CUDA {what} compile failed: {e:?}"))
+}
+
 impl Gpu {
     /// Opens device 0, compiles the kernels and copies the byte `ranges` (offset, len) of
     /// `mapped` (the model file) into VRAM. Matvecs may only read weights inside those ranges.
@@ -487,8 +500,7 @@ impl Gpu {
             arch: Some("compute_61"),
             ..Default::default()
         };
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(SOURCE, opts)
-            .map_err(|e| format!("CUDA kernel compile failed: {e:?}"))?;
+        let ptx = compile(opts, "kernel")?;
         let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
         let func = |n: &str| module.load_function(n).map_err(err(n));
         let matvec = MATVEC_KERNELS
@@ -533,8 +545,7 @@ impl Gpu {
                 options: vec!["-DRLI_MMA".into(), "-DRLI_MMK".into()],
                 ..Default::default()
             };
-            let ptx = cudarc::nvrtc::compile_ptx_with_opts(SOURCE, opts)
-                .map_err(|e| format!("CUDA lean kernel compile failed: {e:?}"))?;
+            let ptx = compile(opts, "lean kernel")?;
             let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
             for (t, name) in [(GgmlType::Q4_K, "q4_k"), (GgmlType::Q6_K, "q6_k")] {
                 for tt in MMK_TOKENS {
@@ -581,8 +592,7 @@ impl Gpu {
                 options: vec!["-DRLI_MMA".into(), "-DRLI_FP4".into()],
                 ..Default::default()
             };
-            let ptx = cudarc::nvrtc::compile_ptx_with_opts(SOURCE, opts)
-                .map_err(|e| format!("CUDA FP4 kernel compile failed: {e:?}"))?;
+            let ptx = compile(opts, "FP4 kernel")?;
             let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
             let f = |n| module.load_function(n).map_err(err(n));
             Some((f("quant_fp4")?, f("mmf_nvfp4")?))
@@ -596,8 +606,7 @@ impl Gpu {
                 maxrregcount: Some(MMA_REGS),
                 ..Default::default()
             };
-            let ptx = cudarc::nvrtc::compile_ptx_with_opts(SOURCE, opts)
-                .map_err(|e| format!("CUDA tensor-core kernel compile failed: {e:?}"))?;
+            let ptx = compile(opts, "tensor-core kernel")?;
             let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
             gemm = Some(
                 GEMM_TILES
