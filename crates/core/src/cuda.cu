@@ -1754,6 +1754,170 @@ MATMUL_MMK(mmk_q8_0_t32, MMK_SIG, MMK_PRE, 0, 32, 1, 1, 1)
 MATMUL_MMK(mmk_q8_0_t64, MMK_SIG, MMK_PRE, 0, 64, 2, 1, 1)
 MATMUL_MMK(mmk_q8_0_t128, MMK_SIG, MMK_PRE, 0, 128, 2, 2, 1)
 
+// An expert's gate and up together, over the pairs moe_group listed, writing silu(gate) * up:
+// mmk_q4_k_id64's arithmetic with 128 rows of each matrix a block and 16 pairs a tile (Qwen4's
+// experts average 16 at 512 tokens). Warp w multiplies gate rows 16 w.. and the same up rows
+// against every pair, so each lane holds a gate sum and its up sum. Twice the products a
+// barrier of the matrices one at a time, the pairs staged once for both, no swiglu launch: an
+// expert of few pairs waited on its barriers (ncu: 6 cycles an instruction, 20-29% compute,
+// 32-43% DRAM). 47.9 KB of shared memory, under the 48 KB a static declaration may take.
+extern "C" __global__ void __launch_bounds__(256) mmk_q4_k_glu16(
+    const uchar* w, ulong g_off, ulong u_off, ulong stride, const uint* perm, const uint* start,
+    const uint* xq, const float* xd, const float* xs, uint x_div, float* y, ulong y_off,
+    uint rows, uint cols, uint row_bytes) {
+    __shared__ uint wq[256 * MK_S];
+    __shared__ uint tq[16 * MK_S];
+    __shared__ float ws[256 * 4];
+    __shared__ float wm[256 * 4];
+    __shared__ float td[16 * 4];
+    __shared__ float ts[16 * 4];
+    uint lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    uint gi = lane / 4, gj = lane % 4;
+    uint ey = blockIdx.y, pb = start[ey], np = start[ey + 1] - pb;
+    uint row0 = blockIdx.x * 128, nk = cols / 128;
+    const uchar* rp[4];
+#pragma unroll
+    for (uint i = 0; i < 4; i++) {
+        uint r = row0 + 16 * warp + 8 * (i % 2) + gi;
+        rp[i] = w + (i < 2 ? g_off : u_off) + ey * stride + (ulong)(r < rows ? r : rows - 1) * row_bytes;
+    }
+    // Warps 0-3 stage the pairs: 8 lanes a pair, 16 bytes each.
+    bool stager = warp < 4;
+    uint ts_row = warp * 4 + lane / 8;
+    for (uint t0 = 0; t0 < np; t0 += 16) {
+        uint last = np - 1 - t0;
+        const uint* xp = xq;
+        const float *dp = xd, *sp = xs;
+        if (stager) {
+            ulong tok = perm[pb + t0 + (ts_row < last ? ts_row : last)] / x_div;
+            xp = xq + tok * (cols / 4) + 4 * (lane % 8);
+            dp = xd + tok * (cols / 32);
+            sp = xs + tok * (cols / 16);
+        }
+        float acc[16];
+#pragma unroll
+        for (uint j = 0; j < 16; j++) acc[j] = 0;
+        U128 q[4], h[4], xv;
+        F128 dv, s0, s1;
+#pragma unroll
+        for (uint i = 0; i < 4; i++) {
+            const uchar* sb = rp[i];
+            q[i] = *(const U128*)(sb + 16 + 16 * gj);
+            h[i] = *(const U128*)sb;
+        }
+        if (stager) {
+            xv = *(const U128*)xp;
+            dv = *(const F128*)dp;
+            s0 = *(const F128*)sp;
+            s1 = *(const F128*)(sp + 4);
+        }
+        for (uint kh = 0; kh < nk; kh++) {
+            uint hf = kh % 2;
+#pragma unroll
+            for (uint i = 0; i < 4; i++) {
+                uint r = 16 * warp + 8 * (i % 2) + gi + 128 * (i / 2);
+                U128 lo, hi;
+#pragma unroll
+                for (uint j = 0; j < 4; j++) {
+                    lo.v[j] = q[i].v[j] & 0x0F0F0F0Fu;
+                    hi.v[j] = (q[i].v[j] >> 4) & 0x0F0F0F0Fu;
+                }
+                uint* wr = wq + r * MK_S + 16 * (gj / 2) + 4 * (gj % 2);
+                *(U128*)wr = lo;
+                *(U128*)(wr + 8) = hi;
+                uint b0 = (h[i].v[1] >> 8 * gj) & 255, b1 = (h[i].v[2] >> 8 * gj) & 255;
+                uint b2 = (h[i].v[3] >> 8 * gj) & 255;
+                uint sc = hf ? (b2 & 0xF) | ((b0 >> 6) << 4) : b0 & 63;
+                uint mn = hf ? (b2 >> 4) | ((b1 >> 6) << 4) : b1 & 63;
+                ws[r * 4 + gj] = h2f(h[i].v[0] & 0xFFFF) * (float)sc;
+                wm[r * 4 + gj] = h2f(h[i].v[0] >> 16) * (float)mn;
+            }
+            if (stager) {
+                *(U128*)(tq + ts_row * MK_S + 4 * (lane % 8)) = xv;
+                *(F128*)(td + ts_row * 4) = dv;
+                F128 sm;
+#pragma unroll
+                for (uint j = 0; j < 4; j++)
+                    sm.v[j] = (j < 2 ? s0 : s1).v[2 * (j % 2)] + (j < 2 ? s0 : s1).v[2 * (j % 2) + 1];
+                *(F128*)(ts + ts_row * 4) = sm;
+            }
+            __syncthreads();
+            // The next step's reads go out before this one's products.
+            if (kh + 1 < nk) {
+                uint kn = kh + 1;
+#pragma unroll
+                for (uint i = 0; i < 4; i++) {
+                    const uchar* sb = rp[i] + (ulong)(kn / 2) * 144;
+                    q[i] = *(const U128*)(sb + 16 + 64 * (kn % 2) + 16 * gj);
+                    h[i] = *(const U128*)sb;
+                }
+                if (stager) {
+                    xv = *(const U128*)(xp + kn * 32);
+                    dv = *(const F128*)(dp + kn * 4);
+                    s0 = *(const F128*)(sp + kn * 8);
+                    s1 = *(const F128*)(sp + kn * 8 + 4);
+                }
+            }
+            int a[2][4][4];
+            F128 sa[2], sb[2], ma[2], mb[2];
+#pragma unroll
+            for (uint n = 0; n < 2; n++) {
+                uint r = 16 * warp + 128 * n;
+                const uint* am = wq + (r + lane % 8 + 8 * (lane / 8 % 2)) * MK_S + 4 * (lane / 16);
+#pragma unroll
+                for (uint g = 0; g < 4; g++) ldm4(am + 8 * g, a[n][g]);
+                sa[n] = *(const F128*)(ws + (r + gi) * 4);
+                sb[n] = *(const F128*)(ws + (r + gi + 8) * 4);
+                ma[n] = *(const F128*)(wm + (r + gi) * 4);
+                mb[n] = *(const F128*)(wm + (r + gi + 8) * 4);
+            }
+            uint tqa = shared_addr(tq + (lane % 8) * MK_S + 4 * (lane / 8 % 2));
+#pragma unroll
+            for (uint o = 0; o < 2; o++) {
+                uint tb = 8 * o, ta = tb + 2 * gj;
+                if (tb > last) continue;
+                F128 d0 = *(const F128*)(td + ta * 4), d1 = *(const F128*)(td + ta * 4 + 4);
+                F128 e0 = *(const F128*)(ts + ta * 4), e1 = *(const F128*)(ts + ta * 4 + 4);
+                int b[4][2];
+#pragma unroll
+                for (uint g = 0; g < 4; g++) ldm2s(tqa + 4 * (8 * o * MK_S + 8 * g), b[g]);
+#pragma unroll
+                for (uint n = 0; n < 2; n++) {
+                    int c[4][4] = {};
+#pragma unroll
+                    for (uint g = 0; g < 4; g++) {
+                        const int* an = a[n][g];
+                        mma32_s8(an[0], an[1], an[2], an[3], b[g][0], b[g][1], c[g]);
+                    }
+                    float* ac = acc + 4 * (2 * o + n);
+#pragma unroll
+                    for (uint g = 0; g < 4; g++) {
+                        ac[0] = fmaf(sa[n].v[g] * d0.v[g], (float)c[g][0], ac[0]);
+                        ac[1] = fmaf(sa[n].v[g] * d1.v[g], (float)c[g][1], ac[1]);
+                        ac[2] = fmaf(sb[n].v[g] * d0.v[g], (float)c[g][2], ac[2]);
+                        ac[3] = fmaf(sb[n].v[g] * d1.v[g], (float)c[g][3], ac[3]);
+                        ac[0] = fmaf(-ma[n].v[g], e0.v[g], ac[0]);
+                        ac[1] = fmaf(-ma[n].v[g], e1.v[g], ac[1]);
+                        ac[2] = fmaf(-mb[n].v[g], e0.v[g], ac[2]);
+                        ac[3] = fmaf(-mb[n].v[g], e1.v[g], ac[3]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (uint o = 0; o < 2; o++) {
+#pragma unroll
+            for (uint e = 0; e < 4; e++) {
+                uint t = 8 * o + 2 * gj + e % 2, row = row0 + 16 * warp + gi + 8 * (e / 2);
+                if (t > last || row >= rows) continue;
+                float g = acc[4 * (2 * o) + e], u = acc[4 * (2 * o + 1) + e];
+                y[y_off + (ulong)perm[pb + t0 + t] * rows + row] = g / (1.0f + expf(-g)) * u;
+            }
+        }
+    }
+}
+
 // The same for Q6_K: 16 columns a scale, so twice the multiplies, and no offsets. Its rows
 // lie at even addresses only, so a quant word is read as two halves. A lane reads a word of
 // low bits and one of high bits and decodes both nibbles, two words, from them (llama.cpp's

@@ -609,8 +609,33 @@ fn moe(
         && e.gate.ty == e.up.ty
         && gate_stride == up_stride
         && wants_q_stacked(b, &[&e.gate, &e.up], n, int8);
+    // Gate, up and SwiGLU in one launch where the down projection then takes int8 rows too.
+    let glu = grouped
+        && halves == [false; 2]
+        && !down_half
+        && e.gate.ty == e.up.ty
+        && gate_stride == up_stride
+        && wants_q_stacked(b, &[&e.gate, &e.up, d], n, int8)
+        && b.has_glu_id(e.gate.ty, n_embd, (e.gate.offset, e.up.offset), gate_stride);
+    if glu {
+        let pair = (e.gate.offset, e.up.offset);
+        b.matmul_q_glu_id(
+            e.gate.ty,
+            ff,
+            n_embd,
+            pair,
+            gate_stride,
+            ne,
+            groups,
+            &s.xq,
+            k,
+            gate,
+            n * k,
+        );
+    }
     let stacks = [(&e.gate, gate_stride, gate), (&e.up, up_stride, up)];
-    for (m, stride, out) in &stacks[..2 - paired as usize] {
+    let n_stacks = if glu { 0 } else { 2 - paired as usize };
+    for (m, stride, out) in &stacks[..n_stacks] {
         let (m, stride, out) = (*m, *stride, *out);
         let (ty, at) = (m.ty, m.offset);
         if half(b, m, stride) {
@@ -672,7 +697,11 @@ fn moe(
             n * k,
         );
     } else if wants_q_stacked(b, &[d], n, int8) {
-        b.swiglu(gate, up, n * k * ff, Some(&s.xq), None);
+        if glu {
+            b.quantize(gate, n * k * ff, &s.xq);
+        } else {
+            b.swiglu(gate, up, n * k * ff, Some(&s.xq), None);
+        }
         let xq = &s.xq;
         if grouped {
             b.matmul_q_id(
