@@ -3,6 +3,28 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: one embedding row per token to the GPU (RTX 5090)
+
+A pp512 pass timed by phase with `Instant` (a temporary build, 40 passes a line): 51.5 ms,
+44.6 of them waiting on the GPU. The CPU's share, with the GPU idle: the residual streams
+(4 copies of each token's embedding, 16 MB) built in 1031 us, copied from pageable memory in
+1389, freed in ~700; the session's GPU state created in 1264 and the first checkpoint's buffer
+allocated in 524 (once a session; the benchmark makes one a run); the n-gram embedding 572
+and its copy 307; the replay walk 300 and the launch 504; the logits read 152.
+
+The CPU now sends one embedding row per token and `hc_spread` makes the streams, the first
+launch of the pass (Metal spreads them as it copies them into its buffer). Against main
+(1b9ad1f), two rounds:
+
+| | main | this |
+|---|---:|---:|
+| pp512 | 9766.6, 9769.3 | 10208.9, 10160.5 |
+| pp4096 | 8603.7, 8605.9 | 8900.6, 8876.9 |
+| tg128 | 207.6, 207.8 | 207.4, 207.6 |
+| tg512 | 208.9, 208.9 | 208.9, 208.8 |
+
+pp512 +4.3%, pp4096 +3.3%, decode level.
+
 ## 2026-12-07: Qwen4-35B-A3B decode on CUDA: the next token's walk while this one runs (RTX 5090)
 
 The replay walk (the queueing code compared with the graph, updating the nodes that changed)
