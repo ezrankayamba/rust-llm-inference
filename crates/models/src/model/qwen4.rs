@@ -331,13 +331,16 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
     })
 }
 
-pub(super) fn new_state(cfg: &crate::config::Config) -> State {
+/// The CPU's state for layers `first..`: an accelerator keeps its own for the layers before,
+/// and copying state that is never read was 35 ms a checkpoint with every layer on a GPU.
+pub(super) fn new_state(cfg: &crate::config::Config, first: usize) -> State {
     let q = cfg.qwen4.as_ref().expect("Qwen4 config");
     let ch = 2 * q.dk * q.n_k + q.dk * q.n_v;
     let delta = q
         .recurrent
         .iter()
-        .map(|&r| match r {
+        .enumerate()
+        .map(|(l, &r)| match r && l >= first {
             true => DeltaState {
                 s: vec![0.0; q.n_v * q.dk * q.dk],
                 tail: vec![0.0; (q.conv - 1) * ch],

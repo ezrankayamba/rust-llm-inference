@@ -742,10 +742,12 @@ impl Model {
             max_ctx,
             accel: None,
             draft: None,
-            rec: self
-                .qwen4
-                .as_ref()
-                .map(|_| Box::new(qwen4::new_state(&self.cfg))),
+            rec: self.qwen4.as_ref().map(|_| {
+                Box::new(qwen4::new_state(
+                    &self.cfg,
+                    self.accel.as_ref().map_or(0, |a| a.layers()),
+                ))
+            }),
         }
     }
 
