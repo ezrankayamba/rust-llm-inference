@@ -25,6 +25,23 @@ launch of the pass (Metal spreads them as it copies them into its buffer). Again
 
 pp512 +4.3%, pp4096 +3.3%, decode level.
 
+Against llama.cpp (`q4bench5.py`, b13ea45: alternated, each engine warmed up on the test
+before its timed run, 30 s rests; nvidia-smi medians while busy):
+
+| | rli | llama.cpp (mean of its reps) |
+|---|---:|---:|
+| pp512 r0 | 10175.5 ± 176 [2902 MHz, 91%, 473 W, 53 C] | 7937.0 ± 2457 [2887 MHz, 87%, 422 W, 52 C] |
+| pp512 r1 | 10202.9 ± 185 [2887 MHz, 91%, 475 W, 52 C] | 10095.0 ± 1268 [2887 MHz, 87%, 491 W, 54 C] |
+| pp512 r2 | 10158.6 ± 155 [2887 MHz, 91%, 477 W, 54 C] | 10066.4 ± 1322 [2887 MHz, 86%, 492 W, 54 C] |
+| pp4096 r0 | 8857.2 ± 64 [2887 MHz, 91%, 450 W, 54 C] | 7400.0 ± 1918 [2872 MHz, 89%, 458 W, 55 C] |
+| pp4096 r1 | 8867.9 ± 55 [2880 MHz, 88%, 453 W, 57 C] | 7070.0 ± 2176 [2872 MHz, 87%, 455 W, 57 C] |
+| pp4096 r2 | 8868.9 ± 38 [2880 MHz, 90%, 454 W, 57 C] | 7293.9 ± 1900 [2872 MHz, 86%, 456 W, 57 C] |
+
+Memory clock 13801 MHz for both; VRAM above idle 20.3-20.6 GB for both. llama-bench is
+bimodal here (its spread), so against its fast phase (~10200 pp512, ~9250 pp4096, from its
+per-repetition rates in the entries below): pp512 level (1.00), pp4096 0.96 (were 0.96 and
+0.93).
+
 ## 2026-12-07: Qwen4-35B-A3B decode on CUDA: the next token's walk while this one runs (RTX 5090)
 
 The replay walk (the queueing code compared with the graph, updating the nodes that changed)
