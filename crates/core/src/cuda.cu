@@ -2349,7 +2349,7 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
     __shared__ float dl[DM_C][DM_V + 1], base[DM_C][DM_V + 1], lg[DM_C], bt[DM_C];
     uint tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gq = lane / 4, q2 = 2 * (lane % 4);
     uint h = blockIdx.x / (DM_D / DM_V), v0 = (blockIdx.x % (DM_D / DM_V)) * DM_V;
-    uint kh = h % n_k;
+    uint khead = h % n_k;
     float* Sh = S + (ulong)h * DM_D * DM_D + v0;
     // Warp w's state tiles: w, w + 8, w + 16, w + 24 of the 8 x 4 tiles of 16 rows by 8.
     float st[4][4];
@@ -2372,8 +2372,8 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             float qv[8], kv[8], sq = 0, sk = 0;
 #pragma unroll
             for (uint d = 0; d < 8; d++) {
-                qv[d] = on ? row[kh * DM_D + p + d] : 0.0f;
-                kv[d] = on ? row[(n_k + kh) * DM_D + p + d] : 0.0f;
+                qv[d] = on ? row[khead * DM_D + p + d] : 0.0f;
+                kv[d] = on ? row[(n_k + khead) * DM_D + p + d] : 0.0f;
                 sq += qv[d] * qv[d];
                 sk += kv[d] * kv[d];
             }
