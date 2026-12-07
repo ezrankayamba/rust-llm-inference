@@ -2293,12 +2293,13 @@ ATTN_FLASH(attn_flash_128, 128)
 // sum over s <= t of e^(g_t - g_s) q_t.k_s X_s; the next S = e^g_last S0 + sum over s of
 // e^(g_last - g_s) k_s X_s^T. Each product splits its operands into a bf16 and the bf16 of
 // what that left, and adds three products (hi hi, hi lo, lo hi), close to f32. dk is DM_D.
+// q, k and the state are split once a chunk, into the pairs the multiplies read: split per
+// product from floats, the kernel ran 42% more instructions than llama.cpp's (ncu).
 // On the RTX 5090 the CUDA-core form (`delta_prep`, `delta_chunks`) took 360 us a 512-token
 // chunk's layer of Qwen4; llama.cpp's took 99.
 #define DM_C 16
 #define DM_V 32
 #define DM_D 128
-#define DM_P 4
 
 // The bf16 pair of (a, b), a in the low half; and the bf16 pair of what that left of them.
 __device__ inline void bf_split(float a, float b, uint& hi, uint& lo) {
@@ -2314,31 +2315,36 @@ __device__ inline void mma16_bf16(const uint* a, uint b0, uint b1, float* c) {
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// c (a 16 x 8 tile: lane 4i + j holds rows i and i + 8, columns 2j and 2j + 1) += A B over K,
-// A(m, k) and B(k, n) read through the accessors.
+// c (a 16 x 8 tile: lane 4i + j holds rows i and i + 8, columns 2j and 2j + 1) += A B over K.
+// A(i, k0, hi, lo) gives the bf16 pairs of the warp's a-register i at step k0 and of what that
+// left, B(i, k0, hi, lo) those of b-register i: the operands are split once per chunk.
 template <int K, class FA, class FB>
 __device__ inline void dm_product(float* c, FA A, FB B) {
-    uint lane = threadIdx.x % 32, g = lane / 4, q = 2 * (lane % 4);
 #pragma unroll
     for (int k0 = 0; k0 < K; k0 += 16) {
         uint ah[4], al[4], bh[2], bl[2];
-        bf_split(A(g, k0 + q), A(g, k0 + q + 1), ah[0], al[0]);
-        bf_split(A(g + 8, k0 + q), A(g + 8, k0 + q + 1), ah[1], al[1]);
-        bf_split(A(g, k0 + q + 8), A(g, k0 + q + 9), ah[2], al[2]);
-        bf_split(A(g + 8, k0 + q + 8), A(g + 8, k0 + q + 9), ah[3], al[3]);
-        bf_split(B(k0 + q, g), B(k0 + q + 1, g), bh[0], bl[0]);
-        bf_split(B(k0 + q + 8, g), B(k0 + q + 9, g), bh[1], bl[1]);
+#pragma unroll
+        for (uint i = 0; i < 4; i++) A(i, k0, ah[i], al[i]);
+#pragma unroll
+        for (uint i = 0; i < 2; i++) B(i, k0, bh[i], bl[i]);
         mma16_bf16(al, bh[0], bh[1], c);
         mma16_bf16(ah, bl[0], bl[1], c);
         mma16_bf16(ah, bh[0], bh[1], c);
     }
 }
 
+// Words a row of split pairs takes: DM_D / 2 pairs, and 4 more so a warp's reads fall in
+// different banks.
+#define DM_W (DM_D / 2 + 4)
+
 extern "C" __global__ void __launch_bounds__(256) delta_mma(
     const float* qkv, ulong qkv_off, const float* ba, ulong ba_off, const float* dt_bias,
     const float* a, float* S, float* o, ulong o_off, uint n, uint n_k, uint n_v, uint ch,
     float eps, float scale) {
-    __shared__ float qs[DM_C][DM_D + DM_P], ks[DM_C][DM_D + DM_P], ss[DM_D][DM_V + DM_P];
+    // q and k as bf16 pairs along the head (h) and the bf16 pairs of what that left (l); the
+    // state likewise, transposed: a column's rows in pairs.
+    __shared__ uint qh[DM_C][DM_W], ql[DM_C][DM_W], kh[DM_C][DM_W], kl[DM_C][DM_W];
+    __shared__ uint sh[DM_V][DM_W], sl[DM_V][DM_W];
     __shared__ float lw[DM_C][DM_C + 1], pp[DM_C][DM_C + 1];
     __shared__ float dl[DM_C][DM_V + 1], base[DM_C][DM_V + 1], lg[DM_C], bt[DM_C];
     uint tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gq = lane / 4, q2 = 2 * (lane % 4);
@@ -2378,9 +2384,10 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             }
             float rq = rsqrtf(sq + eps) * scale, rk = rsqrtf(sk + eps);
 #pragma unroll
-            for (uint d = 0; d < 8; d++) {
-                qs[t][p + d] = qv[d] * rq;
-                ks[t][p + d] = kv[d] * rk;
+            for (uint j = 0; j < 4; j++) {
+                uint w = p / 2 + j;
+                bf_split(qv[2 * j] * rq, qv[2 * j + 1] * rq, qh[t][w], ql[t][w]);
+                bf_split(kv[2 * j] * rk, kv[2 * j + 1] * rk, kh[t][w], kl[t][w]);
             }
         }
         if (warp == 0) {
@@ -2402,13 +2409,21 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
                 bt[lane] = b;
             }
         }
+        {
+            unsigned short *h16 = (unsigned short*)sh, *l16 = (unsigned short*)sl;
 #pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
-            ss[r][c] = st[j][0];
-            ss[r][c + 1] = st[j][1];
-            ss[r + 8][c] = st[j][2];
-            ss[r + 8][c + 1] = st[j][3];
+            for (uint j = 0; j < 4; j++) {
+                uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+#pragma unroll
+                for (uint i = 0; i < 2; i++) {
+                    uint hi, lo, at = c * 2 * DM_W + r + 8 * i;
+                    bf_split(st[j][2 * i], st[j][2 * i + 1], hi, lo);
+                    h16[at] = hi & 0xffff;
+                    h16[at + 2 * DM_W] = hi >> 16;
+                    l16[at] = lo & 0xffff;
+                    l16[at + 2 * DM_W] = lo >> 16;
+                }
+            }
         }
         __syncthreads();
         {
@@ -2416,11 +2431,20 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             uint c0 = (warp % 4) * 8;
             bool isq = warp < 4;
             float acc[4] = {0, 0, 0, 0};
-            auto bs = [&](uint k, uint nn) { return ss[k][c0 + nn]; };
-            if (isq)
-                dm_product<DM_D>(acc, [&](uint m, uint k) { return qs[m][k]; }, bs);
-            else
-                dm_product<DM_D>(acc, [&](uint m, uint k) { return ks[m][k]; }, bs);
+            const uint(*ah)[DM_W] = isq ? qh : kh;
+            const uint(*al)[DM_W] = isq ? ql : kl;
+            dm_product<DM_D>(
+                acc,
+                [&](uint i, uint k0, uint& hi, uint& lo) {
+                    uint r = gq + 8 * (i % 2), w = k0 / 2 + lane % 4 + 4 * (i / 2);
+                    hi = ah[r][w];
+                    lo = al[r][w];
+                },
+                [&](uint i, uint k0, uint& hi, uint& lo) {
+                    uint w = k0 / 2 + lane % 4 + 4 * i;
+                    hi = sh[c0 + gq][w];
+                    lo = sl[c0 + gq][w];
+                });
             const float* vrow = qkv + qkv_off + 2 * n_k * DM_D + h * DM_D + v0;
 #pragma unroll
             for (uint e = 0; e < 4; e++) {
@@ -2439,11 +2463,20 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             bool gram = warp < 2;
             uint c0 = (warp % 2) * 8;
             float acc[4] = {0, 0, 0, 0};
-            auto bk = [&](uint k, uint nn) { return ks[c0 + nn][k]; };
-            if (gram)
-                dm_product<DM_D>(acc, [&](uint m, uint k) { return ks[m][k]; }, bk);
-            else
-                dm_product<DM_D>(acc, [&](uint m, uint k) { return qs[m][k]; }, bk);
+            const uint(*ah)[DM_W] = gram ? kh : qh;
+            const uint(*al)[DM_W] = gram ? kl : ql;
+            dm_product<DM_D>(
+                acc,
+                [&](uint i, uint k0, uint& hi, uint& lo) {
+                    uint r = gq + 8 * (i % 2), w = k0 / 2 + lane % 4 + 4 * (i / 2);
+                    hi = ah[r][w];
+                    lo = al[r][w];
+                },
+                [&](uint i, uint k0, uint& hi, uint& lo) {
+                    uint w = k0 / 2 + lane % 4 + 4 * i;
+                    hi = kh[c0 + gq][w];
+                    lo = kl[c0 + gq][w];
+                });
 #pragma unroll
             for (uint e = 0; e < 4; e++) {
                 uint rr = gq + 8 * (e / 2), cc = c0 + q2 + e % 2;
@@ -2487,8 +2520,20 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
             uint ti = warp + 8 * j, r = (ti / 4) * 16, c = (ti % 4) * 8;
 #pragma unroll
             for (uint e = 0; e < 4; e++) st[j][e] *= dec;
-            dm_product<DM_C>(st[j], [&](uint m, uint k) { return ks[k][r + m]; },
-                             [&](uint k, uint nn) { return dl[k][c + nn]; });
+            // A is k transposed: a register's pair is one dim of two tokens, the halves of
+            // two words of kh (kl).
+            dm_product<DM_C>(
+                st[j],
+                [&](uint i, uint k0, uint& hi, uint& lo) {
+                    uint d = r + gq + 8 * (i % 2), t = q2 + 8 * (i / 2);
+                    uint sel = d % 2 ? 0x7632 : 0x5410;
+                    hi = __byte_perm(kh[t][d / 2], kh[t + 1][d / 2], sel);
+                    lo = __byte_perm(kl[t][d / 2], kl[t + 1][d / 2], sel);
+                },
+                [&](uint i, uint k0, uint& hi, uint& lo) {
+                    uint t = q2 + 8 * i;
+                    bf_split(dl[t][c + gq], dl[t + 1][c + gq], hi, lo);
+                });
         }
         __syncthreads();
     }
