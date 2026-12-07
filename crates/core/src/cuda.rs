@@ -1025,15 +1025,30 @@ impl<'a> Call<'a> {
     }
 }
 
-/// A token's launches as a CUDA graph ([`Gpu::run_graph`]): replaying it costs less per launch
-/// than queueing each (2.8 against 4.0 microseconds on an A100) and takes one driver call.
+/// A token's launches as CUDA graphs ([`Gpu::run_graph`]): replaying them costs less per
+/// launch than queueing each (2.8 against 4.0 microseconds on an A100). They are cut into
+/// pieces of [`graph_piece`] launches, launched one after another, so the GPU runs the first
+/// while the driver takes the next: as one graph of 1295 launches, a Qwen4 token left an RTX
+/// 5090 idle for the whole of its launch call (WDDM).
 pub struct Graph {
-    graph: sys::CUgraph,
-    exec: sys::CUgraphExec,
+    /// Each piece's graph and executable, and the end of its launches.
+    pieces: Vec<(sys::CUgraph, sys::CUgraphExec, usize)>,
     /// Per launch, in order: its node, the node's parameters and what was last launched.
     nodes: Vec<sys::CUgraphNode>,
     params: Vec<sys::CUDA_KERNEL_NODE_PARAMS>,
     recs: Vec<Rec>,
+}
+
+static GRAPH_PIECE: OnceLock<usize> = OnceLock::new();
+
+/// Launches a piece of a graph holds: `RLI_CUDA_GRAPH_PIECE`, else 256.
+fn graph_piece() -> usize {
+    *GRAPH_PIECE.get_or_init(|| {
+        let v = std::env::var("RLI_CUDA_GRAPH_PIECE").ok();
+        v.and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(256)
+    })
 }
 
 // SAFETY: the handles are only used through `Gpu::run_graph`, on the context's stream; the
@@ -1042,15 +1057,50 @@ unsafe impl Send for Graph {}
 
 impl Drop for Graph {
     fn drop(&mut self) {
-        // SAFETY: both handles came from `Gpu::run_graph` and are not used again.
-        unsafe {
-            sys::cuGraphExecDestroy(self.exec);
-            sys::cuGraphDestroy(self.graph);
+        for &(graph, exec, _) in &self.pieces {
+            // SAFETY: both handles came from `Gpu::run_graph` and are not used again.
+            unsafe {
+                sys::cuGraphExecDestroy(exec);
+                sys::cuGraphDestroy(graph);
+            }
         }
     }
 }
 
+/// Starts capturing `stream`'s launches.
+///
+/// # Safety
+/// `stream` is live and not capturing.
+unsafe fn begin_capture(stream: sys::CUstream) {
+    let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+    unsafe { sys::cuStreamBeginCapture_v2(stream, mode) }
+        .result()
+        .expect("CUDA capture failed");
+}
+
+/// Ends the capture of `stream`, giving what it captured.
+///
+/// # Safety
+/// `stream` is capturing.
+unsafe fn end_capture(stream: sys::CUstream) -> sys::CUgraph {
+    let mut graph = std::ptr::null_mut();
+    unsafe { sys::cuStreamEndCapture(stream, &mut graph) }
+        .result()
+        .expect("CUDA capture failed");
+    graph
+}
+
 impl Graph {
+    /// Launches the pieces on `stream`, in order.
+    fn launch(&self, stream: sys::CUstream) {
+        for &(_, exec, _) in &self.pieces {
+            // SAFETY: the piece is live and was captured on this stream.
+            unsafe { sys::cuGraphLaunch(exec, stream) }
+                .result()
+                .expect("CUDA graph launch failed");
+        }
+    }
+
     /// Makes launch `i` of the graph `rec` (same kernel, new grid or arguments).
     fn set(&mut self, i: usize, rec: Rec) {
         self.recs[i] = rec;
@@ -1062,9 +1112,15 @@ impl Graph {
         let p = &mut self.params[i];
         [p.gridDimX, p.gridDimY, p.gridDimZ, p.blockDimX] = rec.dims;
         p.kernelParams = ptrs.as_mut_ptr();
-        // SAFETY: the node belongs to this graph; the driver copies the arguments (each 4 or
+        let exec = self
+            .pieces
+            .iter()
+            .find(|&&(.., end)| i < end)
+            .expect("launch in a piece")
+            .1;
+        // SAFETY: the node belongs to this piece; the driver copies the arguments (each 4 or
         // 8 bytes, the low bytes of its u64) before returning.
-        unsafe { sys::cuGraphExecKernelNodeSetParams_v2(self.exec, self.nodes[i], p) }
+        unsafe { sys::cuGraphExecKernelNodeSetParams_v2(exec, self.nodes[i], p) }
             .result()
             .expect("CUDA graph update failed");
     }
@@ -1088,91 +1144,88 @@ impl Gpu {
                 unreachable!()
             };
             if next == g.recs.len() {
-                // SAFETY: the graph is live and was captured on this stream.
-                unsafe { sys::cuGraphLaunch(g.exec, stream) }
-                    .result()
-                    .expect("CUDA graph launch failed");
+                g.launch(stream);
                 return;
             }
             *slot = None;
         }
-        let (mut graph, mut exec) = (std::ptr::null_mut(), std::ptr::null_mut());
-        // SAFETY: the stream is live, and capture ends before the graph is used.
-        unsafe {
-            sys::cuStreamBeginCapture_v2(
-                stream,
-                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-            )
-        }
-        .result()
-        .expect("CUDA capture failed");
+        // SAFETY: the stream is live, and capture ends before the graphs are used.
+        unsafe { begin_capture(stream) };
         let mut b = Batch {
             gpu: self,
-            mode: Mode::Capture(Vec::new()),
+            mode: Mode::Capture(Vec::new(), Vec::new()),
             fp4_acts: false,
         };
         f(&mut b);
-        let Mode::Capture(recs) = b.mode else {
+        let Mode::Capture(recs, mut cut) = b.mode else {
             unreachable!()
         };
-        let mut n = recs.len();
-        let mut nodes = vec![std::ptr::null_mut(); n];
-        // SAFETY: `nodes` has room for the `n` it is told of; the handles outlive their uses.
-        let params: Vec<sys::CUDA_KERNEL_NODE_PARAMS> = unsafe {
-            sys::cuStreamEndCapture(stream, &mut graph)
-                .result()
-                .expect("CUDA capture failed");
-            sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0)
-                .result()
-                .expect("CUDA graph failed");
-            sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut n)
-                .result()
-                .expect("CUDA graph nodes");
-            nodes
-                .iter()
-                .map(|&node| {
-                    let mut p = std::mem::zeroed();
-                    sys::cuGraphKernelNodeGetParams_v2(node, &mut p)
-                        .result()
-                        .expect("CUDA graph node");
-                    p
-                })
-                .collect()
-        };
-        // Updates address nodes by launch order, so the nodes must come back in that order.
-        assert_eq!(
-            n,
-            recs.len(),
-            "CUDA graph has other nodes than were launched"
-        );
-        for (p, r) in params.iter().zip(&recs) {
-            assert_eq!(
-                [p.gridDimX, p.gridDimY, p.gridDimZ, p.blockDimX],
-                r.dims,
-                "CUDA graph node order"
-            );
-            for i in 0..r.n {
-                // SAFETY: the node holds `r.n` arguments of these sizes.
-                let have = unsafe {
-                    let a = *p.kernelParams.add(i) as *const u8;
-                    let mut v = [0u8; 8];
-                    std::ptr::copy_nonoverlapping(a, v.as_mut_ptr(), r.sizes[i] as usize);
-                    u64::from_le_bytes(v)
-                };
-                assert_eq!(have, r.bits[i], "CUDA graph node order");
+        // SAFETY: as above; the stream is capturing the launches since the last cut.
+        cut.push((unsafe { end_capture(stream) }, recs.len()));
+        let (mut pieces, mut nodes, mut params) = (Vec::new(), Vec::new(), Vec::new());
+        let mut start = 0;
+        for (graph, end) in cut {
+            if end == start {
+                // SAFETY: an empty graph, not used again.
+                unsafe { sys::cuGraphDestroy(graph) };
+                continue;
             }
+            let mut exec = std::ptr::null_mut();
+            let mut n = end - start;
+            let mut ns = vec![std::ptr::null_mut(); n];
+            // SAFETY: `ns` has room for the `n` it is told of; the handles outlive their uses.
+            let ps: Vec<sys::CUDA_KERNEL_NODE_PARAMS> = unsafe {
+                sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0)
+                    .result()
+                    .expect("CUDA graph failed");
+                sys::cuGraphGetNodes(graph, ns.as_mut_ptr(), &mut n)
+                    .result()
+                    .expect("CUDA graph nodes");
+                ns.iter()
+                    .map(|&node| {
+                        let mut p = std::mem::zeroed();
+                        sys::cuGraphKernelNodeGetParams_v2(node, &mut p)
+                            .result()
+                            .expect("CUDA graph node");
+                        p
+                    })
+                    .collect()
+            };
+            // Updates address nodes by launch order, so the nodes must come back in that order.
+            assert_eq!(
+                n,
+                end - start,
+                "CUDA graph has other nodes than were launched"
+            );
+            for (p, r) in ps.iter().zip(&recs[start..end]) {
+                assert_eq!(
+                    [p.gridDimX, p.gridDimY, p.gridDimZ, p.blockDimX],
+                    r.dims,
+                    "CUDA graph node order"
+                );
+                for i in 0..r.n {
+                    // SAFETY: the node holds `r.n` arguments of these sizes.
+                    let have = unsafe {
+                        let a = *p.kernelParams.add(i) as *const u8;
+                        let mut v = [0u8; 8];
+                        std::ptr::copy_nonoverlapping(a, v.as_mut_ptr(), r.sizes[i] as usize);
+                        u64::from_le_bytes(v)
+                    };
+                    assert_eq!(have, r.bits[i], "CUDA graph node order");
+                }
+            }
+            pieces.push((graph, exec, end));
+            nodes.extend(ns);
+            params.extend(ps);
+            start = end;
         }
         let g = slot.insert(Graph {
-            graph,
-            exec,
+            pieces,
             nodes,
             params,
             recs,
         });
-        // SAFETY: as above.
-        unsafe { sys::cuGraphLaunch(g.exec, stream) }
-            .result()
-            .expect("CUDA graph launch failed");
+        g.launch(stream);
     }
 
     /// Waits for all queued work.
@@ -1274,8 +1327,10 @@ impl Gpu {
 enum Mode<'a> {
     /// To the stream.
     Queue,
-    /// To the stream, which is capturing them, and into the list.
-    Capture(Vec<Rec>),
+    /// To the stream, which is capturing them, and into the list; the stream's capture is
+    /// cut every [`graph_piece`] launches, each piece's graph kept with the end of its
+    /// launches.
+    Capture(Vec<Rec>, Vec<(sys::CUgraph, usize)>),
     /// Nowhere: each is compared with the graph's launch of that index, which is updated if
     /// it differs. The index stops advancing at a launch the graph can't become.
     Replay(&'a mut Graph, usize),
@@ -1326,7 +1381,18 @@ impl<'a> Batch<'a> {
         }
         match &mut self.mode {
             Mode::Queue => {}
-            Mode::Capture(recs) => recs.push(call.rec),
+            Mode::Capture(recs, cut) => {
+                recs.push(call.rec);
+                if recs.len().is_multiple_of(graph_piece()) {
+                    let stream = self.gpu.stream.cu_stream();
+                    // SAFETY: the stream is capturing this batch's launches, and capture goes
+                    // on at once.
+                    unsafe {
+                        cut.push((end_capture(stream), recs.len()));
+                        begin_capture(stream);
+                    }
+                }
+            }
             Mode::Replay(g, next) => {
                 let Some(have) = g.recs.get(*next) else {
                     *next = usize::MAX;
