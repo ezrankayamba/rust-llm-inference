@@ -521,18 +521,29 @@ fn moe(
     // a 512-token chunk's layer.
     let tiled = |w: &Weight| n >= ROUTER_TILED_TOKENS && w.ty == GgmlType::F32;
     let gate_tiled = shared.is_some_and(|(gi, _)| tiled(gi));
+    // From GEMM_MIN_TOKENS an F32 router written out as f16 goes through the f16 GEMM, as
+    // llama.cpp's goes through tensor cores: Qwen4's took 54 us a 512-token chunk's layer on
+    // the tiled f32 matmul. `precise` keeps f32.
+    let router_gemm = int8
+        && router.ty == GgmlType::F32
+        && b.has_gemm(router.ty, router.cols, n)
+        && router.rows * router.cols <= s.wh.len();
+    let router_tiled = tiled(router) && !router_gemm;
     let (ro, so) = (At(&s.router, 0), At(&s.shared_gate, 0));
-    let zs: Vec<_> = [
-        (tiled(router), (ro, n * router.rows)),
-        (gate_tiled, (so, n)),
-    ]
-    .into_iter()
-    .filter_map(|(t, z)| t.then_some(z))
-    .collect();
-    if !zs.is_empty() {
-        b.to_f16_zero(xb, 0, &s.xh, &zs);
+    let zs: Vec<_> = [(router_tiled, (ro, n * router.rows)), (gate_tiled, (so, n))]
+        .into_iter()
+        .filter_map(|(t, z)| t.then_some(z))
+        .collect();
+    if router_gemm || !zs.is_empty() {
+        // The router's input as f16 where the GEMM takes it, in the launch that zeroes.
+        let half = if router_gemm { n * router.cols } else { 0 };
+        b.to_f16_zero(xb, half, &s.xh, &zs);
     }
-    if tiled(router) {
+    if router_gemm {
+        let r = router;
+        b.dequant(r.ty, r.rows, r.cols, r.offset, &s.wh);
+        b.gemm(r.rows, r.cols, &s.wh, &s.xh, ro, n);
+    } else if router_tiled {
         b.matmul_f32_add(router.rows, router.cols, router.offset, xb, ro, n);
     } else if n <= ROUTER_MATVEC_TOKENS
         && matches!(router.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
