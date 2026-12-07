@@ -3,6 +3,24 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B decode on CUDA: a token's graph in pieces, which did not gain (RTX 5090)
+
+Under `nsys --cuda-graph-trace=node`, a decoded token (one graph of 1295 launches) took 6.39 ms
+with the GPU busy 4.38 (68%), and `cuGraphLaunch` 1.2 ms of CPU; llama.cpp's took 5.79 with
+the GPU busy 4.65 (80%), as about 11 smaller graphs. So the token's graph was cut into pieces
+of N launches, launched in turn, for the GPU to start on one while the driver took the next
+(branch `dec-a1`, `RLI_CUDA_GRAPH_PIECE`). Against main (aef6082), tg128, two rounds:
+
+| | main | N = 128 | 256 | 512 |
+|---|---:|---:|---:|---:|
+| r1 | 194.0 | 193.8 | 192.2 | 193.4 |
+| r2 | 191.6 | 193.5 | 193.5 | 193.5 |
+
+Level. The idle time and launch cost were the profiler's own (node tracing times every node):
+without it a token is 5.15 ms, and the launch is not on its critical path. Measure decode gaps
+without `--cuda-graph-trace=node`. (The tg64 runs at depth 4096 printed nothing and were not
+repeated.)
+
 ## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: small GEMMs in parts; three tries that did not gain (RTX 5090)
 
 Nsight on main (7c923fb), a 512-token pass: 46.3 ms against llama.cpp's 43.5, both 98% busy.
