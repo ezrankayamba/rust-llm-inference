@@ -902,11 +902,12 @@ impl Model {
     ) -> Option<Vec<f32>> {
         assert!(rows <= tokens.len() && rows <= self.logit_rows());
         // A pass that runs wholly on the accelerator has nothing for the pool to do, and
-        // handing it over costs a thread wake-up per token.
+        // handing it over costs a thread wake-up per token (Qwen4's layers aren't in
+        // `self.layers`, hence `n_layer`).
         if self
             .accel
             .as_ref()
-            .is_some_and(|a| a.layers() == self.layers.len())
+            .is_some_and(|a| a.layers() == self.cfg.n_layer)
         {
             return self.forward_batch_in_pool(sess, tokens, rows);
         }

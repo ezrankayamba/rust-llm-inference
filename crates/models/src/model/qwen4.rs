@@ -470,7 +470,11 @@ impl Model {
                 let mut l = vec![0.0; tail * self.output.rows];
                 let want = (tail > 0).then_some(&mut l[..]);
                 if a.forward_streams(self, state.as_mut(), &mut x, emb.as_deref(), pos, want) {
-                    logits.extend_from_slice(&l);
+                    if logits.is_empty() {
+                        logits = l;
+                    } else {
+                        logits.extend_from_slice(&l);
+                    }
                     continue;
                 }
                 first = a.layers();
