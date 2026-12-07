@@ -3,6 +3,36 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B decode on CUDA: the next token's walk while this one runs (RTX 5090)
+
+The replay walk (the queueing code compared with the graph, updating the nodes that changed)
+took 202 us a token, with the GPU idle. A decoded token's next position is known, so after
+launching a token, the next one's walk runs while the GPU works (`Gpu::prepare_graph`; updates
+don't touch launches already queued), and the next call launches it as is
+(`Gpu::launch_prepared`, keyed by session and position; another walk, a new buffer, a full
+cache or a score buffer that must grow walk as before). Against main (4975a54), alternating,
+two rounds:
+
+| | main | this |
+|---|---:|---:|
+| tg128 | 199.5, 174.6 (±37.5, disturbed) | 207.7, 207.2 |
+| tg512 | 200.1, 199.9 | 208.9, 208.9 |
+
++4.2%. Against llama.cpp (`q4bench6.py`: alternated, each engine warmed up on the test before
+its timed run, 30 s rests; nvidia-smi medians while busy):
+
+| | rli | llama.cpp | ratio |
+|---|---:|---:|---:|
+| tg128 r0 | 207.5 [2910 MHz, 96%, 384 W, 49 C] | 188.8 ± 4.8 [2917 MHz, 91%, 313 W, 47 C] | 1.099 |
+| tg128 r1 | 207.3 [2910 MHz, 96%, 384 W, 48 C] | 190.6 ± 12.4 [2917 MHz, 95%, 321 W, 48 C] | 1.087 |
+| tg128 r2 | 207.5 [2910 MHz, 96%, 382 W, 49 C] | 188.5 ± 16.4 [2917 MHz, 95%, 317 W, 47 C] | 1.101 |
+| tg512 r0 | 208.8 [2910 MHz, 95%, 386 W, 50 C] | 191.5 ± 2.0 [2917 MHz, 95%, 322 W, 48 C] | 1.090 |
+| tg512 r1 | 208.9 [2917 MHz, 95%, 387 W, 51 C] | 195.0 ± 5.4 [2917 MHz, 95%, 325 W, 49 C] | 1.071 |
+| tg512 r2 | 208.9 [2910 MHz, 96%, 390 W, 52 C] | 193.5 ± 7.7 [2917 MHz, 95%, 326 W, 49 C] | 1.080 |
+
+Memory clock 13801 MHz for both; VRAM above idle 19.9-20.0 GB (rli), 20.1-20.5 (llama.cpp).
+Decode is 7-10% ahead of llama.cpp (was level, 193 against 193).
+
 ## 2026-12-07: Qwen4-35B-A3B decode on CUDA: no thread pool hand-off (RTX 5090)
 
 A decoded token timed by phase with `Instant` (a temporary build, 64 tokens a line), not
