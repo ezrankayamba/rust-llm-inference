@@ -3,6 +3,51 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: checkpoints, graphs, CPU state (RTX 5090)
+
+At pp512 the GPU was 58-62% busy. Timing a pass's phases on the host found 60 ms of forward
+pass and 35 ms of checkpoint after it, with the GPU idle. Three changes, each on top of the last:
+
+1. The CUDA state's checkpoints stay in VRAM: one slab per checkpoint, copied device to device
+   (`Gpu::copy`), where each was about 61 synchronous reads to the host. The copies take 0.4 ms.
+2. Qwen4's prompt chunks are replayed as graphs keyed by (tokens, rows), from the second time a
+   key comes up.
+3. The CPU's recurrent state covers only the layers the CPU runs. Every checkpoint had cloned all
+   30 DeltaNet layers' state (63 MB) into fresh memory, 35 ms, for layers on the GPU that never
+   read it.
+
+`bench --gpu-layers 999`, tok/s, the two builds alternating over 2 rounds (50 x pp512,
+10 x pp4096, 3 x tg128):
+
+| | main (83af968) | 1 | 1 | 2 | 2 | 3 |
+|---|---:|---:|---:|---:|---:|---:|
+| pp512 | 4923, 4959 | 5479, 5503 | 5513, 5488 | 5729, 5710 | 5882, 5800 | 7828, 7789 |
+| pp4096 | 6384, 6381 | 6520, 6506 | 6487, 6479 | 6724, 6703 | 6805, 6790 | 7075, 7058 |
+| tg128 | 155.3, 155.2 | 154.9 | 154.7, 154.4 | 154.7, 154.8 | 155.3, 153.8 | 155.1, 154.6 |
+
+Each pair of columns is one A/B run, so compare within a run. Step 3 alone is +34% at pp512.
+Altogether pp512 4940 -> 7810 (+58%) and pp4096 6380 -> 7070 (+11%).
+
+Against llama.cpp 74e7f44 (`q4bench3.py`: alternated, 30 s rests, nvidia-smi every 100 ms;
+100 x pp512, 20 x pp4096, 5 x tg128):
+
+| | rli tok/s | GPU (SM, util, power, temp) | llama.cpp tok/s | GPU | ratio |
+|---|---:|---|---:|---|---:|
+| pp512 r0 | 7897.9 ± 89.4 | 2895 MHz, 90%, 418 W, 49 C | 5310.1 ± 839.3 | 2400 MHz, 69%, 64 W, 39 C | 1.487 |
+| pp512 r1 | 7827.2 ± 112.7 | 2895 MHz, 90%, 419 W, 49 C | 6370.0 ± 524.2 | 2902 MHz, 64%, 338 W, 48 C | 1.229 |
+| pp512 r2 | 7842.2 ± 103.6 | 2895 MHz, 88%, 420 W, 50 C | 7109.5 ± 1480.3 | 2910 MHz, 73%, 226 W, 44 C | 1.103 |
+| pp4096 r0 | 7063.1 ± 34.1 | 2895 MHz, 94%, 404 W, 50 C | 5898.1 ± 861.1 | 2895 MHz, 62%, 328 W, 49 C | 1.198 |
+| pp4096 r1 | 6956.3 ± 35.4 | 2895 MHz, 93%, 401 W, 51 C | 5618.9 ± 599.3 | 2895 MHz, 63%, 235 W, 50 C | 1.238 |
+| pp4096 r2 | 6961.4 ± 36.0 | 2895 MHz, 88%, 404 W, 52 C | 5578.8 ± 617.6 | 2902 MHz, 63%, 205 W, 50 C | 1.248 |
+| tg128 r0 | 153.6 ± 0.1 | 2917 MHz, 90%, 314 W, 50 C | 184.6 ± 13.0 | 2917 MHz, 93%, 314 W, 49 C | 0.832 |
+| tg128 r1 | 155.0 ± 0.1 | 2917 MHz, 91%, 317 W, 48 C | 196.3 ± 0.7 | 2917 MHz, 95%, 320 W, 47 C | 0.789 |
+| tg128 r2 | 154.8 ± 0.1 | 2917 MHz, 91%, 316 W, 47 C | 196.3 ± 0.7 | 2917 MHz, 95%, 319 W, 46 C | 0.789 |
+
+Peak VRAM: rli 20.34-20.63 GB, llama.cpp 20.53-20.61. Ours now keeps the GPU 88-94% busy at
+about 410 W. llama.cpp's prompt rounds never warmed up in this run: 63-73% busy at 64-338 W,
+with a wide spread. In the run before (above) they reached 85% busy and 483 W, pp512 ~10000 and
+pp4096 6350-7370. Against those warm figures pp512 is about 0.78 and pp4096 about 1.0.
+
 ## 2026-12-07: Qwen4-35B-A3B prompts on CUDA: conv, GEMM parts, chunked DeltaNet, Q8_0 int8 (RTX 5090)
 
 A 512-token prompt's GPU time before (`RLI_CUDA_PROF=1`): the experts' lean Q4_K matmul 25.5%,
