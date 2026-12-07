@@ -2284,6 +2284,224 @@ extern "C" __global__ void __launch_bounds__(128) NAME(                         
 }
 ATTN_FLASH(attn_flash_64, 64)
 ATTN_FLASH(attn_flash_128, 128)
+// `delta_net` over a prompt chunk on bf16 tensor cores, llama.cpp's schedule (its
+// `gdn_single`): a block of 8 warps per (value head, DM_V of its state columns) takes the
+// tokens DM_C at a time, its part of the state held in the warps' accumulators throughout.
+// With g_t the cumulative log decay from the chunk's start and S0 the state there:
+// delta_t = beta_t (v_t - e^g_t k_t S0); (I + A) X = delta with A[t][s] = beta_t
+// e^(g_t - g_s) k_t.k_s for s < t (forward substitution, in f32); o_t = e^g_t q_t S0 +
+// sum over s <= t of e^(g_t - g_s) q_t.k_s X_s; the next S = e^g_last S0 + sum over s of
+// e^(g_last - g_s) k_s X_s^T. Each product splits its operands into a bf16 and the bf16 of
+// what that left, and adds three products (hi hi, hi lo, lo hi), close to f32. dk is DM_D.
+// On the RTX 5090 the CUDA-core form (`delta_prep`, `delta_chunks`) took 360 us a 512-token
+// chunk's layer of Qwen4; llama.cpp's took 99.
+#define DM_C 16
+#define DM_V 32
+#define DM_D 128
+#define DM_P 4
+
+// The bf16 pair of (a, b), a in the low half; and the bf16 pair of what that left of them.
+__device__ inline void bf_split(float a, float b, uint& hi, uint& lo) {
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(hi) : "f"(b), "f"(a));
+    float ra = a - __uint_as_float(hi << 16), rb = b - __uint_as_float(hi & 0xffff0000u);
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo) : "f"(rb), "f"(ra));
+}
+
+__device__ inline void mma16_bf16(const uint* a, uint b0, uint b1, float* c) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// c (a 16 x 8 tile: lane 4i + j holds rows i and i + 8, columns 2j and 2j + 1) += A B over K,
+// A(m, k) and B(k, n) read through the accessors.
+template <int K, class FA, class FB>
+__device__ inline void dm_product(float* c, FA A, FB B) {
+    uint lane = threadIdx.x % 32, g = lane / 4, q = 2 * (lane % 4);
+#pragma unroll
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        uint ah[4], al[4], bh[2], bl[2];
+        bf_split(A(g, k0 + q), A(g, k0 + q + 1), ah[0], al[0]);
+        bf_split(A(g + 8, k0 + q), A(g + 8, k0 + q + 1), ah[1], al[1]);
+        bf_split(A(g, k0 + q + 8), A(g, k0 + q + 9), ah[2], al[2]);
+        bf_split(A(g + 8, k0 + q + 8), A(g + 8, k0 + q + 9), ah[3], al[3]);
+        bf_split(B(k0 + q, g), B(k0 + q + 1, g), bh[0], bl[0]);
+        bf_split(B(k0 + q + 8, g), B(k0 + q + 9, g), bh[1], bl[1]);
+        mma16_bf16(al, bh[0], bh[1], c);
+        mma16_bf16(ah, bl[0], bl[1], c);
+        mma16_bf16(ah, bh[0], bh[1], c);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) delta_mma(
+    const float* qkv, ulong qkv_off, const float* ba, ulong ba_off, const float* dt_bias,
+    const float* a, float* S, float* o, ulong o_off, uint n, uint n_k, uint n_v, uint ch,
+    float eps, float scale) {
+    __shared__ float qs[DM_C][DM_D + DM_P], ks[DM_C][DM_D + DM_P], ss[DM_D][DM_V + DM_P];
+    __shared__ float lw[DM_C][DM_C + 1], pp[DM_C][DM_C + 1];
+    __shared__ float dl[DM_C][DM_V + 1], base[DM_C][DM_V + 1], lg[DM_C], bt[DM_C];
+    uint tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gq = lane / 4, q2 = 2 * (lane % 4);
+    uint h = blockIdx.x / (DM_D / DM_V), v0 = (blockIdx.x % (DM_D / DM_V)) * DM_V;
+    uint kh = h % n_k;
+    float* Sh = S + (ulong)h * DM_D * DM_D + v0;
+    // Warp w's state tiles: w, w + 8, w + 16, w + 24 of the 8 x 4 tiles of 16 rows by 8.
+    float st[4][4];
+#pragma unroll
+    for (uint j = 0; j < 4; j++) {
+        uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+        st[j][0] = Sh[(ulong)r * DM_D + c];
+        st[j][1] = Sh[(ulong)r * DM_D + c + 1];
+        st[j][2] = Sh[(ulong)(r + 8) * DM_D + c];
+        st[j][3] = Sh[(ulong)(r + 8) * DM_D + c + 1];
+    }
+    const float al_bias = dt_bias[h], a_h = a[h];
+    for (uint t0 = 0; t0 < n; t0 += DM_C) {
+        uint valid = min((uint)DM_C, n - t0);
+        {
+            // q and k of a token over 16 threads, 8 dims each: unit length, q times scale.
+            uint t = tid / 16, p = 8 * (tid % 16);
+            bool on = t < valid;
+            const float* row = qkv + qkv_off + (ulong)(t0 + (on ? t : 0)) * ch;
+            float qv[8], kv[8], sq = 0, sk = 0;
+#pragma unroll
+            for (uint d = 0; d < 8; d++) {
+                qv[d] = on ? row[kh * DM_D + p + d] : 0.0f;
+                kv[d] = on ? row[(n_k + kh) * DM_D + p + d] : 0.0f;
+                sq += qv[d] * qv[d];
+                sk += kv[d] * kv[d];
+            }
+#pragma unroll
+            for (int m = 8; m > 0; m >>= 1) {
+                sq += __shfl_xor_sync(0xffffffff, sq, m);
+                sk += __shfl_xor_sync(0xffffffff, sk, m);
+            }
+            float rq = rsqrtf(sq + eps) * scale, rk = rsqrtf(sk + eps);
+#pragma unroll
+            for (uint d = 0; d < 8; d++) {
+                qs[t][p + d] = qv[d] * rq;
+                ks[t][p + d] = kv[d] * rk;
+            }
+        }
+        if (warp == 0) {
+            // beta and the cumulative log decay; tokens past n add nothing.
+            float l = 0, b = 0;
+            if (lane < valid) {
+                const float* bb = ba + ba_off + (ulong)(t0 + lane) * 2 * n_v;
+                b = 1.0f / (1.0f + expf(-bb[h]));
+                float al = bb[n_v + h] + al_bias;
+                l = (al > 20.0f ? al : logf(1.0f + expf(al))) * a_h;
+            }
+#pragma unroll
+            for (int m = 1; m < DM_C; m <<= 1) {
+                float u = __shfl_up_sync(0xffffffff, l, m);
+                if (lane >= (uint)m) l += u;
+            }
+            if (lane < DM_C) {
+                lg[lane] = l;
+                bt[lane] = b;
+            }
+        }
+#pragma unroll
+        for (uint j = 0; j < 4; j++) {
+            uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+            ss[r][c] = st[j][0];
+            ss[r][c + 1] = st[j][1];
+            ss[r + 8][c] = st[j][2];
+            ss[r + 8][c + 1] = st[j][3];
+        }
+        __syncthreads();
+        {
+            // Warps 0-3: q S, 4-7: k S, 8 columns each.
+            uint c0 = (warp % 4) * 8;
+            bool isq = warp < 4;
+            float acc[4] = {0, 0, 0, 0};
+            auto bs = [&](uint k, uint nn) { return ss[k][c0 + nn]; };
+            if (isq)
+                dm_product<DM_D>(acc, [&](uint m, uint k) { return qs[m][k]; }, bs);
+            else
+                dm_product<DM_D>(acc, [&](uint m, uint k) { return ks[m][k]; }, bs);
+            const float* vrow = qkv + qkv_off + 2 * n_k * DM_D + h * DM_D + v0;
+#pragma unroll
+            for (uint e = 0; e < 4; e++) {
+                uint t = gq + 8 * (e / 2), v = c0 + q2 + e % 2;
+                float dec = expf(lg[t]);
+                if (isq) {
+                    base[t][v] = dec * acc[e];
+                } else {
+                    float vv = t < valid ? vrow[(ulong)(t0 + t) * ch + v] : 0.0f;
+                    dl[t][v] = bt[t] * (vv - dec * acc[e]);
+                }
+            }
+        }
+        if (warp < 4) {
+            // Warps 0-1: k k^T, 2-3: q k^T, 8 columns each.
+            bool gram = warp < 2;
+            uint c0 = (warp % 2) * 8;
+            float acc[4] = {0, 0, 0, 0};
+            auto bk = [&](uint k, uint nn) { return ks[c0 + nn][k]; };
+            if (gram)
+                dm_product<DM_D>(acc, [&](uint m, uint k) { return ks[m][k]; }, bk);
+            else
+                dm_product<DM_D>(acc, [&](uint m, uint k) { return qs[m][k]; }, bk);
+#pragma unroll
+            for (uint e = 0; e < 4; e++) {
+                uint rr = gq + 8 * (e / 2), cc = c0 + q2 + e % 2;
+                float v = rr < valid && cc <= rr ? acc[e] * expf(lg[rr] - lg[cc]) : 0.0f;
+                if (gram)
+                    lw[rr][cc] = cc < rr ? v * bt[rr] : 0.0f;
+                else
+                    pp[rr][cc] = v;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            // X by forward substitution, a lane per column.
+            float x[DM_C];
+#pragma unroll
+            for (uint t = 0; t < DM_C; t++) {
+                float s = dl[t][lane];
+#pragma unroll
+                for (uint u = 0; u < t; u++) s -= lw[t][u] * x[u];
+                x[t] = s;
+                dl[t][lane] = s;
+            }
+        }
+        __syncthreads();
+        for (uint e = tid; e < DM_C * DM_V; e += 256) {
+            uint t = e / DM_V, v = e % DM_V;
+            float out = base[t][v];
+            for (uint s = 0; s <= t; s++) out += pp[t][s] * dl[s][v];
+            if (t < valid) o[o_off + (ulong)(t0 + t) * n_v * DM_D + h * DM_D + v0 + v] = out;
+        }
+        __syncthreads();
+        float last = lg[DM_C - 1];
+        for (uint e = tid; e < DM_C * DM_V; e += 256) {
+            uint t = e / DM_V, v = e % DM_V;
+            dl[t][v] *= expf(last - lg[t]);
+        }
+        __syncthreads();
+        float dec = expf(last);
+#pragma unroll
+        for (uint j = 0; j < 4; j++) {
+            uint ti = warp + 8 * j, r = (ti / 4) * 16, c = (ti % 4) * 8;
+#pragma unroll
+            for (uint e = 0; e < 4; e++) st[j][e] *= dec;
+            dm_product<DM_C>(st[j], [&](uint m, uint k) { return ks[k][r + m]; },
+                             [&](uint k, uint nn) { return dl[k][c + nn]; });
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (uint j = 0; j < 4; j++) {
+        uint ti = warp + 8 * j, r = (ti / 4) * 16 + gq, c = (ti % 4) * 8 + q2;
+        Sh[(ulong)r * DM_D + c] = st[j][0];
+        Sh[(ulong)r * DM_D + c + 1] = st[j][1];
+        Sh[(ulong)(r + 8) * DM_D + c] = st[j][2];
+        Sh[(ulong)(r + 8) * DM_D + c + 1] = st[j][3];
+    }
+}
+
 #else  // the tensor-core kernels of the second compile
 // Tile loading reads everything it needs from global memory into registers before it stores
 // anything: a warp waits for a read only when it uses the result, so the reads of all its rows
@@ -3148,6 +3366,7 @@ extern "C" __global__ void attn_pv_h(const float* scores, const float* vc, float
         if (half) oh[at] = f2h(c[o][j % 4]);
     }
 }
+
 
 #endif  // RLI_MMK
 #else  // the rest of the file is not part of the tensor-core compile

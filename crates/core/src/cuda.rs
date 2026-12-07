@@ -305,6 +305,9 @@ impl Blocks {
 /// Positions a block of [`Batch::attention_sparse`] scores at a time (`SPARSE_CHUNK`), and its
 /// threads.
 const SPARSE_CHUNK: usize = 256;
+/// The head size and state columns a block of `delta_mma` takes (`DM_D`, `DM_V` in cuda.cu).
+const DM_D: usize = 128;
+const DM_V: usize = 32;
 /// State columns a warp of [`Batch::delta_net`] holds (`DN_COLS` in cuda.cu).
 const DN_COLS: usize = 4;
 const SPARSE_THREADS: u32 = 128;
@@ -437,6 +440,8 @@ pub struct Gpu {
     attn_half: Option<(CudaFunction, CudaFunction, CudaFunction)>,
     /// Flash attention (`attn_flash_*`, the lean compile) by head size; empty where unused.
     attn_flash: Vec<(u32, CudaFunction)>,
+    /// DeltaNet over prompt chunks on bf16 tensor cores, with the lean kernels.
+    delta_mma: Option<CudaFunction>,
     /// NVFP4 on FP4 tensor cores (the compute_120a compile): `quant_fp4` and `mmf_nvfp4`.
     fp4: Option<(CudaFunction, CudaFunction)>,
     other: Vec<(&'static str, CudaFunction)>,
@@ -518,6 +523,7 @@ impl Gpu {
         };
         let (mut mmk, mut mmk_id) = (Vec::new(), Vec::new());
         let mut attn_flash = Vec::new();
+        let mut delta_mma = None;
         if mma && lean {
             let opts = cudarc::nvrtc::CompileOptions {
                 arch: Some("compute_80"),
@@ -549,6 +555,15 @@ impl Gpu {
                     let n = format!("attn_flash_{hd}");
                     attn_flash.push((hd, module.load_function(&n).map_err(err(&n))?));
                 }
+            }
+            // DeltaNet's prompt chunks on tensor cores; RLI_CUDA_DELTA_MMA=0 keeps
+            // `delta_prep` and `delta_chunks`.
+            if std::env::var("RLI_CUDA_DELTA_MMA").as_deref() != Ok("0") {
+                delta_mma = Some(
+                    module
+                        .load_function("delta_mma")
+                        .map_err(err("delta_mma"))?,
+                );
             }
         }
         // On compute capability 12.0 (an RTX 5090) NVFP4 matrices can multiply on FP4 tensor
@@ -756,6 +771,7 @@ impl Gpu {
             gemm_direct_id,
             attn_half,
             attn_flash,
+            delta_mma,
             fp4,
             gemm_id,
             other,
@@ -2958,7 +2974,25 @@ impl<'a> Batch<'a> {
         let u = |v: usize| u32::try_from(v).expect("fits u32");
         let dims = [u(n), u(dk), u(n_k), u(n_v), u(ch)];
         let scale = 1.0 / (dk as f32).sqrt();
-        if sh.chunked(n) {
+        let mma = self.gpu.delta_mma.as_ref().filter(|_| dk == DM_D);
+        if let (true, Some(f)) = (sh.chunked(n), mma) {
+            let mut l = self.call(f);
+            l.arg(&qkv.0.0)
+                .arg(&offs[0])
+                .arg(&ba.0.0)
+                .arg(&offs[1])
+                .arg(&dt_bias.0)
+                .arg(&a.0)
+                .arg(&s.0)
+                .arg(&o.0.0)
+                .arg(&offs[2]);
+            for v in [&dims[0], &dims[2], &dims[3], &dims[4]] {
+                l.arg(v);
+            }
+            l.arg(&eps).arg(&scale);
+            // A block per value head and DM_V of its state columns.
+            self.launch(l, grid(n_v * dk / DM_V, 256));
+        } else if sh.chunked(n) {
             assert!(scratch.len() >= sh.scratch(n));
             let mut l = self.call(self.gpu.other("delta_prep"));
             l.arg(&qkv.0.0)
