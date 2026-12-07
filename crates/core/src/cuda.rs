@@ -1758,6 +1758,22 @@ impl<'a> Batch<'a> {
             }
             return;
         }
+        // A product whose smallest tiles are fewer than the multiprocessors takes the columns in
+        // as many parts as it has 64-column steps: on an RTX 5090 Qwen4's router (256 rows by
+        // 2048 columns, 512 tokens) was 32 blocks and 27 us, DeltaNet's beta and alpha (64 rows)
+        // 8 blocks and 27 us.
+        let (sms, room) = self.gpu.gemm_room;
+        let (sr, st, _) = GEMM_TILES[0];
+        if rows.div_ceil(sr) * n_tok.div_ceil(st) < sms {
+            let (tr, tt, _) = GEMM_TILES[2];
+            let tiles = rows.div_ceil(tr) * n_tok.div_ceil(tt);
+            let parts = (cols / GEMM_COLS).min(GEMM_PARTS_WIDE).min(room / tiles);
+            if parts > 1 {
+                self.zero_rows(y, (0, rows, rows), n_tok);
+                self.gemm_tile(2, parts, true, (0, rows, rows), cols, wh, xh, y, n_tok);
+                return;
+            }
+        }
         // The larger tile once it still leaves a few blocks per multiprocessor.
         let (lr, lt, _) = GEMM_TILES[1];
         let i = (rows.div_ceil(lr) * n_tok.div_ceil(lt) >= GEMM_BLOCKS_MIN) as usize;
