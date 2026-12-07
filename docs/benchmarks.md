@@ -3,6 +3,25 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-07: Qwen4-35B-A3B decode on CUDA: no thread pool hand-off (RTX 5090)
+
+A decoded token timed by phase with `Instant` (a temporary build, 64 tokens a line), not
+under nsys: of 5.15 ms, 4.31 waiting on the GPU, `run_graph` 0.50, and the rest CPU work
+with the GPU idle. 80 us of that was `pool().install`: the check that skips it for a pass
+wholly on the accelerator compared `a.layers()` with `Model.layers`, which is empty for
+Qwen4 (its layers are in `qwen4::Weights`), so every token went to a pool thread and back.
+It now compares with `cfg.n_layer`; the logits buffer is also returned rather than copied
+into a second one (24 us). Against main (c8fbbf0), alternating, two rounds:
+
+| | main | this |
+|---|---:|---:|
+| tg128 | 193.4, 193.5 | 198.9, 199.2 |
+| tg512 | 194.7, 194.6 | 200.2, 200.2 |
+
++2.9%. What is left per token (5.02 ms): 202 us in the replay walk (the queueing code run
+against the graph, 1295 launches, 52 node updates), 238 in `cuGraphLaunch` (the GPU starts
+during it), 38 copying the logits out of page-locked memory, ~85 other CPU work.
+
 ## 2026-12-07: Qwen4-35B-A3B decode on CUDA: a token's graph in pieces, which did not gain (RTX 5090)
 
 Under `nsys --cuda-graph-trace=node`, a decoded token (one graph of 1295 launches) took 6.39 ms
