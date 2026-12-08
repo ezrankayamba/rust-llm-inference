@@ -397,6 +397,9 @@ pub struct Gpu {
     /// The tensor scale of each NVFP4 matrix, by file offset ([`Gpu::set_scale`]).
     scales: HashMap<usize, f32>,
     stream: Arc<CudaStream>,
+    /// Kernels are launched with programmatic dependent launch: each may start while the one
+    /// before it finishes, and waits for it in `PDL_WAIT`.
+    pdl: bool,
     /// Page-locked host memory that large downloads land in, and its length.
     pinned: Mutex<Option<(PinnedHostSlice<f32>, usize)>>,
     weights: CudaSlice<u8>,
@@ -496,11 +499,27 @@ impl Gpu {
         // SAFETY: every buffer is used on this one stream.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.new_stream().map_err(err("create stream"))?;
+        let cc = ctx
+            .compute_capability()
+            .map_err(err("compute capability"))?;
+        // From compute capability 9.0 kernels are launched with programmatic dependent launch
+        // (`PDL_WAIT` in cuda.cu), which needs every compile to be for 9.0 at least;
+        // RLI_CUDA_PDL=0 keeps plain launches.
+        let pdl = cc.0 >= 9 && std::env::var("RLI_CUDA_PDL").as_deref() != Ok("0");
+        let with_pdl = |mut o: cudarc::nvrtc::CompileOptions| {
+            if pdl {
+                if matches!(o.arch, Some("compute_61" | "compute_80")) {
+                    o.arch = Some("compute_90");
+                }
+                o.options.push("-DRLI_PDL".into());
+            }
+            o
+        };
         // compute_61 (Pascal, 2016) for the int8 kernels' dp4a instruction.
-        let opts = cudarc::nvrtc::CompileOptions {
+        let opts = with_pdl(cudarc::nvrtc::CompileOptions {
             arch: Some("compute_61"),
             ..Default::default()
-        };
+        });
         let ptx = compile(opts, "kernel")?;
         let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
         let func = |n: &str| module.load_function(n).map_err(err(n));
@@ -541,11 +560,11 @@ impl Gpu {
         let mut attn_flash = Vec::new();
         let mut delta_mma = None;
         if mma && lean {
-            let opts = cudarc::nvrtc::CompileOptions {
+            let opts = with_pdl(cudarc::nvrtc::CompileOptions {
                 arch: Some("compute_80"),
                 options: vec!["-DRLI_MMA".into(), "-DRLI_MMK".into()],
                 ..Default::default()
-            };
+            });
             let ptx = compile(opts, "lean kernel")?;
             let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
             for (t, name) in [(GgmlType::Q4_K, "q4_k"), (GgmlType::Q6_K, "q6_k")] {
@@ -584,15 +603,12 @@ impl Gpu {
         // On compute capability 12.0 (an RTX 5090) NVFP4 matrices can multiply on FP4 tensor
         // cores (`Batch::set_fp4_acts`), whose instructions belong to that capability alone
         // (compute_120a).
-        let cc = ctx
-            .compute_capability()
-            .map_err(err("compute capability"))?;
         let fp4 = if cc == (12, 0) {
-            let opts = cudarc::nvrtc::CompileOptions {
+            let opts = with_pdl(cudarc::nvrtc::CompileOptions {
                 arch: Some("compute_120a"),
                 options: vec!["-DRLI_MMA".into(), "-DRLI_FP4".into()],
                 ..Default::default()
-            };
+            });
             let ptx = compile(opts, "FP4 kernel")?;
             let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
             let f = |n| module.load_function(n).map_err(err(n));
@@ -601,12 +617,12 @@ impl Gpu {
             None
         };
         let mmq = if mma {
-            let opts = cudarc::nvrtc::CompileOptions {
+            let opts = with_pdl(cudarc::nvrtc::CompileOptions {
                 arch: Some("compute_80"),
                 options: vec!["-DRLI_MMA".into()],
                 maxrregcount: Some(MMA_REGS),
                 ..Default::default()
-            };
+            });
             let ptx = compile(opts, "tensor-core kernel")?;
             let module = ctx.load_module(ptx).map_err(err("load CUDA module"))?;
             gemm = Some(
@@ -749,6 +765,7 @@ impl Gpu {
         let gemm_room = (sms, sms * (shared / GEMM_ADD_SHARED));
         Ok(Self {
             stream,
+            pdl,
             pinned: Mutex::new(None),
             weights,
             placed,
@@ -1357,6 +1374,42 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// Launches `rec` as one that may start while the launch before it finishes.
+    fn launch_pdl(&self, rec: &Rec, cfg: &LaunchConfig) {
+        let mut ptrs = [std::ptr::null_mut(); MAX_ARGS];
+        for (p, b) in ptrs.iter_mut().zip(&rec.bits) {
+            *p = b as *const u64 as *mut std::ffi::c_void;
+        }
+        // SAFETY: zero is a valid bit pattern for the attribute, whose fields are then set.
+        let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+        attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attr.value.programmaticStreamSerializationAllowed = 1;
+        let c = sys::CUlaunchConfig {
+            gridDimX: cfg.grid_dim.0,
+            gridDimY: cfg.grid_dim.1,
+            gridDimZ: cfg.grid_dim.2,
+            blockDimX: cfg.block_dim.0,
+            blockDimY: cfg.block_dim.1,
+            blockDimZ: cfg.block_dim.2,
+            sharedMemBytes: cfg.shared_mem_bytes,
+            hStream: self.gpu.stream.cu_stream(),
+            attrs: &mut attr,
+            numAttrs: 1,
+        };
+        // SAFETY: as for `LaunchArgs::launch`: `rec` holds the kernel's parameters in order,
+        // each in the low bytes of its u64, which the driver copies before returning.
+        unsafe {
+            sys::cuLaunchKernelEx(
+                &c,
+                (*rec.func).cu_function(),
+                ptrs.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        }
+        .result()
+        .expect("CUDA launch failed");
+    }
+
     fn launch(&mut self, mut call: Call<'_>, cfg: LaunchConfig) {
         call.rec.dims = [
             cfg.grid_dim.0,
@@ -1370,9 +1423,13 @@ impl<'a> Batch<'a> {
                 self.gpu.sync();
             }
             let start = std::time::Instant::now();
-            // SAFETY: each caller passes exactly the parameters of the kernel's signature in
-            // cuda.cu, with buffer bounds asserted or sized by construction.
-            unsafe { args.launch(cfg) }.expect("CUDA launch failed");
+            if self.gpu.pdl {
+                self.launch_pdl(&call.rec, &cfg);
+            } else {
+                // SAFETY: each caller passes exactly the parameters of the kernel's signature in
+                // cuda.cu, with buffer bounds asserted or sized by construction.
+                unsafe { args.launch(cfg) }.expect("CUDA launch failed");
+            }
             if timed {
                 self.gpu.sync();
                 let dt = start.elapsed().as_secs_f64();

@@ -12,6 +12,17 @@ typedef unsigned long long ulong;
 
 #define NEG_INF __uint_as_float(0xff800000u)
 
+// Programmatic dependent launch (compute capability 9.0+, compiled with RLI_PDL): a kernel may
+// be launched while the one before it finishes, so every kernel waits here for the one before
+// it to complete and its writes to be visible before doing anything else.
+// Letting the next kernel launch early as well (`griddepcontrol.launch_dependents` here) made
+// decode slower: Qwen4 2.5%, Qwen3-0.6B 30%.
+#if defined(RLI_PDL) && __CUDA_ARCH__ >= 900
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#else
+#define PDL_WAIT()
+#endif
+
 // Little-endian IEEE half at p (any alignment) to f32.
 __device__ inline float h_bits(uint b) {
     uint sign = (b & 0x8000u) << 16, e = (b >> 10) & 31, m = b & 1023;
@@ -144,7 +155,7 @@ __device__ inline float wt_nvfp4(const uchar* r, uint c, uint l) {
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const float* x, ulong x_off,      \
                                 float* y, ulong y_off, uint rows, uint cols, uint row_bytes,   \
                                 const uint* ids, ulong id_stride, uint x_stride,               \
-                                uint x_div, uint y_stride, float scale) {                      \
+                                uint x_div, uint y_stride, float scale) { PDL_WAIT();          \
     /* A block of 128 threads takes 4 rows, a warp each. One of 256 takes a single row, its */ \
     /* 8 warps every 8th step of it: a small matrix (a MoE router) is all memory latency,   */ \
     /* and that leaves each warp fewer rounds of reads.                                     */ \
@@ -307,7 +318,7 @@ __device__ inline float sb_nvfp4(const uchar* b, const float* x, uint lane) {
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const float* x, ulong x_off,      \
                                 float* y, ulong y_off, uint rows, uint cols, uint row_bytes,   \
                                 const uint* ids, ulong id_stride, uint x_stride,               \
-                                uint x_div, uint y_stride, float scale) {                      \
+                                uint x_div, uint y_stride, float scale) { PDL_WAIT();          \
     __shared__ float red[8];                                                                   \
     uint warp = threadIdx.x / 32, lane = threadIdx.x % 32;                                     \
     bool wide = blockDim.x > ROWS_PER_BLOCK * 32;                                              \
@@ -350,7 +361,7 @@ MATVEC_SB(matvec_nvfp4, sb_nvfp4, 4 * 36, wt_nvfp4)
 #define MATMUL(NAME, WT)                                                                       \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const float* x, ulong x_off,      \
                                 float* y, ulong y_off, uint rows, uint cols, uint row_bytes,   \
-                                uint n_tok, float scale) {                                     \
+                                uint n_tok, float scale) { PDL_WAIT();                         \
     uint row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / 32;                                 \
     uint lane = threadIdx.x % 32;                                                              \
     uint t0 = blockIdx.y * TILE;                                                               \
@@ -400,7 +411,7 @@ __device__ inline unsigned short f2h(float f) {
 }
 
 #ifndef RLI_MMA
-extern "C" __global__ void to_f16(const float* x, ulong x_off, unsigned short* out, uint n) {
+extern "C" __global__ void to_f16(const float* x, ulong x_off, unsigned short* out, uint n) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f2h(x[x_off + i]);
 }
@@ -409,7 +420,7 @@ extern "C" __global__ void to_f16(const float* x, ulong x_off, unsigned short* o
 // and n2 values; 0 for none): a launch instead of four.
 extern "C" __global__ void to_f16_zero(const float* x, ulong x_off, unsigned short* out, uint n,
                                        float* z0, ulong o0, uint n0, float* z1, ulong o1, uint n1,
-                                       float* z2, ulong o2, uint n2) {
+                                       float* z2, ulong o2, uint n2) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f2h(x[x_off + i]);
     if (i < n0) z0[o0 + i] = 0;
@@ -420,7 +431,7 @@ extern "C" __global__ void to_f16_zero(const float* x, ulong x_off, unsigned sho
 // A warp per 32 weights of a row.
 #define DEQUANT(NAME, WT)                                                                      \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, unsigned short* out, uint rows, uint cols, \
-                                uint row_bytes, float scale) {                                 \
+                                uint row_bytes, float scale) { PDL_WAIT();                     \
     uint lane = threadIdx.x % 32;                                                              \
     ulong chunk = (ulong)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;                    \
     uint row = (uint)(chunk / (cols / 32)), c = (uint)(chunk % (cols / 32));                   \
@@ -487,7 +498,7 @@ __device__ inline void quant_block(float v, ulong blk, signed char* xq, float* x
 
 // One 32-value block of one token per warp.
 extern "C" __global__ void quant_x(const float* x, ulong x_off, signed char* xq, float* xd,
-                                   float* xs, uint n_blocks) {
+                                   float* xs, uint n_blocks) { PDL_WAIT();
     uint blk = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     if (blk >= n_blocks) return;
     quant_block(x[x_off + (ulong)blk * 32 + threadIdx.x % 32], blk, xq, xd, xs);
@@ -527,7 +538,7 @@ __device__ inline void mq_load_q6_k(const uchar* b, uint lane, uint r, uint* wq,
 #define MATMUL_Q(NAME, LOAD, SB_BYTES)                                                         \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const uint* xq, const float* xd,  \
                                 const float* xs, float* y, ulong y_off, uint rows, uint cols,  \
-                                uint row_bytes, uint n_tok) {                                  \
+                                uint row_bytes, uint n_tok) { PDL_WAIT();                      \
     __shared__ uint wq[64 * MQ_PAD];                                                           \
     __shared__ float ws[16 * MQ_PAD];                                                          \
     __shared__ float wm[16 * MQ_PAD];                                                          \
@@ -585,7 +596,7 @@ MATMUL_Q(mmq_q6_k, mq_load_q6_k, 210)
 // The n (token, expert) pairs of a chunk grouped by expert: perm lists the pairs expert by
 // expert, and expert e's are perm[start[e]] up to perm[start[e + 1]]. One block.
 extern "C" __global__ void moe_group(const uint* ids, uint* perm, uint* start, uint n,
-                                     uint n_expert) {
+                                     uint n_expert) { PDL_WAIT();
     __shared__ uint cnt[2049];
     uint t = threadIdx.x;
     for (uint e = t; e <= n_expert; e += blockDim.x) cnt[e] = 0;
@@ -613,7 +624,7 @@ extern "C" __global__ void moe_group(const uint* ids, uint* perm, uint* start, u
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, ulong stride, const uint* perm,   \
                                 const uint* start, const uint* xq, const float* xd,            \
                                 const float* xs, uint x_div, float* y, ulong y_off, uint rows, \
-                                uint cols, uint row_bytes) {                                   \
+                                uint cols, uint row_bytes) { PDL_WAIT();                       \
     __shared__ uint wq[64 * MQ_PAD];                                                           \
     __shared__ float ws[16 * MQ_PAD];                                                          \
     __shared__ float wm[16 * MQ_PAD];                                                          \
@@ -900,7 +911,7 @@ __device__ inline void q4_k_scale(const U128& hd, uint i, float* sc, float* mn) 
 // 8u + j reads 16 bytes of super-block u, which hold weights 16 (j % 2).. of sub-blocks
 // j & ~1 (low nibbles) and j | 1 (high).
 extern "C" __global__ void dequant_q4_k(const uchar* w, ulong w_off, unsigned short* out,
-                                        uint rows, uint cols, uint row_bytes) {
+                                        uint rows, uint cols, uint row_bytes) { PDL_WAIT();
     uint lane = threadIdx.x % 32, u = lane / 8, j = lane % 8;
     uint steps = (cols / 256 + 3) / 4;
     ulong chunk = (ulong)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -935,7 +946,7 @@ DEQUANT(dequant_q4_k_any, wt_q4_k)
 // stores them as one 16-byte word. A thread per weight took 5 byte loads and a 2-byte store
 // each, 280 us for a 4096x4096 matrix on an A100.
 extern "C" __global__ void dequant_q6_k(const uchar* w, ulong w_off, unsigned short* out,
-                                        uint rows, uint cols, uint row_bytes) {
+                                        uint rows, uint cols, uint row_bytes) { PDL_WAIT();
     uint lane = threadIdx.x % 32, nsb = cols / 256;
     ulong chunk = (ulong)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     uint row = (uint)(chunk / nsb), sb = (uint)(chunk % nsb);
@@ -977,7 +988,7 @@ extern "C" __global__ void dequant_q6_k(const uchar* w, ulong w_off, unsigned sh
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const int* xq, const float* xd,   \
                                 const float* xs, float* y, ulong y_off, uint rows, uint cols,  \
                                 uint row_bytes, const uint* ids, ulong id_stride,              \
-                                uint x_stride, uint x_div, uint y_stride, uint add ARGS) {     \
+                                uint x_stride, uint x_div, uint y_stride, uint add ARGS) { PDL_WAIT();     \
     uint row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / 32;                                 \
     uint lane = threadIdx.x % 32;                                                              \
     if (row >= rows) return;                                                                   \
@@ -1021,7 +1032,7 @@ MATVEC_Q(mvq_nvfp4_pair, mvq_nvfp4_step8, 144, 8, MVQ_PAIR_SCALE_ARGS, MVQ_PAIR_
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const int* xq,                    \
                                           const float* xd, const float* xs, float* y,          \
                                           ulong y_off, uint rows, uint cols, uint row_bytes,   \
-                                          uint n_tok, uint add) {                              \
+                                          uint n_tok, uint add) { PDL_WAIT();                  \
     uint row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / 32;                                 \
     uint lane = threadIdx.x % 32, n_sb = cols / 256;                                           \
     if (row >= rows) return;                                                                   \
@@ -1099,7 +1110,7 @@ MVQ_MULTI(mvq_q4_k_multi4, 4)
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const int* xq,                    \
                                 const float* xd, const float* xs, float* y,                    \
                                 ulong y_off, uint rows, uint cols, uint row_bytes,             \
-                                uint n_tok, uint add) {                                        \
+                                uint n_tok, uint add) { PDL_WAIT();                            \
     uint row = blockIdx.x * ROWS_PER_BLOCK + threadIdx.x / 32;                                 \
     uint lane = threadIdx.x % 32, n_sb = cols / 256;                                           \
     if (row >= rows) return;                                                                   \
@@ -1274,7 +1285,7 @@ __device__ inline float fp4_err(const float* v, uint c) {
 // A block per token: x (rows of cols f32) to NVFP4 rows of cols / 64 * 36 bytes in xf, and
 // the token's scale in xg.
 extern "C" __global__ void __launch_bounds__(256) quant_fp4(const float* x, ulong x_off,
-                                                           uchar* xf, float* xg, uint cols) {
+                                                           uchar* xf, float* xg, uint cols) { PDL_WAIT();
     __shared__ float part[8];
     const float* xr = x + x_off + (ulong)blockIdx.x * cols;
     float mx = 0;
@@ -1352,7 +1363,7 @@ __device__ inline void mma_fp4(const uint* a, uint b0, uint b1, uint sa, uint sb
 #define MF_W 36
 extern "C" __global__ void __launch_bounds__(256) mmf_nvfp4(
     const uchar* w, ulong w_off, const uchar* xf, const float* xg, float* y, ulong y_off,
-    uint rows, uint cols, uint row_bytes, uint n_tok, uint add, float scale, uint parts) {
+    uint rows, uint cols, uint row_bytes, uint n_tok, uint add, float scale, uint parts) { PDL_WAIT();
     __shared__ uint sw[MF_R * MF_W], sx[MF_T * MF_W];
     uint tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     uint wr = 32 * (warp % 4), wt = 32 * (warp / 4), g = lane / 4, tg = lane % 4;
@@ -1549,7 +1560,7 @@ __device__ inline void ldm2s(uint a, int* b) {
     uint rows, uint cols, uint row_bytes
 #define MMK_PRE_ID uint n_tok = 0;
 #define MATMUL_MMK(NAME, SIG, PRE, ID, T, NTX, AHEAD, Q8)                                      \
-extern "C" __global__ void NAME(SIG) {                                                         \
+extern "C" __global__ void NAME(SIG) { PDL_WAIT();                                             \
     PRE                                                                                        \
     __shared__ uint wq[128 * MK_S];                                                            \
     __shared__ uint tq[T * MK_S];                                                              \
@@ -1783,7 +1794,7 @@ __device__ inline void ldm1(const uint* p, int* b) {
             dv[p] = *(const F128*)(dp[p] + (KH) * 4);                                          \
         }
 #define MATMUL_MMK6(NAME, SIG, PRE, ID, T, NTX, AHEAD)                                         \
-extern "C" __global__ void NAME(SIG) {                                                         \
+extern "C" __global__ void NAME(SIG) { PDL_WAIT();                                             \
     PRE                                                                                        \
     __shared__ uint wq[128 * MK_S];                                                            \
     __shared__ uint tq[T * MK_S];                                                              \
@@ -1970,7 +1981,7 @@ extern "C" __global__ void NAME(SIG) {                                          
             for (uint p = 0; p < 4; p++) sc[p] = sb[rs[p] + 36 * (lane % 8 / 4) + lane % 4];   \
         }
 #define MATMUL_MMKF(NAME, T, NTX)                                                              \
-extern "C" __global__ void NAME(MMKF_SIG) {                                                    \
+extern "C" __global__ void NAME(MMKF_SIG) { PDL_WAIT();                                        \
     MMK_PRE                                                                                    \
     __shared__ uint wq[128 * MK_S];                                                            \
     __shared__ uint tq[T * MK_S];                                                              \
@@ -2279,7 +2290,7 @@ __device__ inline void attn_flash(const float* q, const float* kc, const float* 
 #define ATTN_FLASH(NAME, HD)                                                                   \
 extern "C" __global__ void __launch_bounds__(128) NAME(                                        \
     const float* q, const float* kc, const float* vc, float* out, unsigned short* oh,          \
-    uint half, uint n_head, uint n_kv, uint n_pos, uint kv_dim, float scale, uint n_tok) {     \
+    uint half, uint n_head, uint n_kv, uint n_pos, uint kv_dim, float scale, uint n_tok) { PDL_WAIT();     \
     attn_flash<HD>(q, kc, vc, out, oh, half, n_head, n_kv, n_pos, kv_dim, scale, n_tok);       \
 }
 ATTN_FLASH(attn_flash_64, 64)
@@ -2485,7 +2496,7 @@ __device__ inline void attn_flash_masked(const float* q, const float* kc, const 
 extern "C" __global__ void __launch_bounds__(128) attn_flash_256(
     const float* q, const float* kc, const float* vc, float* out, unsigned short* oh, uint half,
     uint n_head, uint n_kv, uint n_pos, uint kv_dim, float scale, uint n_tok, const uint* sel,
-    uint ratio, uint keep) {
+    uint ratio, uint keep) { PDL_WAIT();
     attn_flash_masked<256, 128>(q, kc, vc, out, oh, half, n_head, n_kv, n_pos, kv_dim, scale,
                                n_tok, sel, ratio, keep);
 }
@@ -2542,7 +2553,7 @@ __device__ inline void dm_product(float* c, FA A, FB B) {
 extern "C" __global__ void __launch_bounds__(256) delta_mma(
     const float* qkv, ulong qkv_off, const float* ba, ulong ba_off, const float* dt_bias,
     const float* a, float* S, float* o, ulong o_off, uint n, uint n_k, uint n_v, uint ch,
-    float eps, float scale) {
+    float eps, float scale) { PDL_WAIT();
     __shared__ float qs[DM_C][DM_D + DM_P], ks[DM_C][DM_D + DM_P], ss[DM_D][DM_V + DM_P];
     __shared__ float lw[DM_C][DM_C + 1], pp[DM_C][DM_C + 1];
     __shared__ float dl[DM_C][DM_V + 1], base[DM_C][DM_V + 1], lg[DM_C], bt[DM_C];
@@ -2719,7 +2730,7 @@ extern "C" __global__ void __launch_bounds__(256) delta_mma(
 #define MATMUL_MMA(NAME, SB_BYTES, K32, T)                                                           \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, const uint* xq, const float* xd,  \
                                 const float* xs, float* y, ulong y_off, uint rows, uint cols,  \
-                                uint row_bytes, uint n_tok, uint parts) {                      \
+                                uint row_bytes, uint n_tok, uint parts) { PDL_WAIT();          \
     const uint NG = K32 ? 4 : 8, NP = MA_R / MA_NW / (K32 ? 2 : 1), NT = T / MA_NW;         \
     uint acc_on = parts, ntt = (n_tok + T - 1) / T, part = blockIdx.y / ntt;             \
     if (!parts) parts = 1;                                                                     \
@@ -2931,7 +2942,7 @@ struct __attribute__((aligned(16))) V128 {
 #define GEMM_F16(NAME, R, T, NW, RG, ACC)                                                         \
 extern "C" __global__ void NAME(const uint* wh, const uint* xh, float* y, ulong y_off,         \
                                 uint rows, uint cols, uint n_tok, uint parts, uint base,       \
-                                uint ldy, uint acc) {                                          \
+                                uint ldy, uint acc) { PDL_WAIT();                              \
     const uint NRG = R / (16 * RG), NWG = NW / NRG, NO = T / 8 / NWG;                          \
     if (!ACC) parts = 1, base = 0, ldy = rows, acc = 0;                                        \
     __shared__ uint wt[R * GE_S];                                                              \
@@ -3166,7 +3177,7 @@ __device__ inline void gq5_0_dec(const ulong*, const ulong* raw, uint j, uint dp
 #define GEMM_ID(NAME, SB_BYTES, HDR, LOAD, DEC, DENSE, ARGS, NTOK, PARTS, T, NW, AHEAD)        \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, ulong stride, const uint* perm,   \
                                 const uint* start, const uint* xh, uint x_div, float* y,       \
-                                ulong y_off, uint rows, uint cols, uint row_bytes ARGS) {      \
+                                ulong y_off, uint rows, uint cols, uint row_bytes ARGS) { PDL_WAIT();      \
     uint ntt = DENSE ? ((NTOK) + T - 1) / T : 1, part = DENSE ? blockIdx.y / ntt : 0;          \
     uint ey = DENSE ? 0 : blockIdx.y, pb = DENSE ? blockIdx.y % ntt * T : start[ey];           \
     uint kb = part * (cols / 64) / (PARTS), ke = (part + 1) * (cols / 64) / (PARTS);           \
@@ -3344,7 +3355,7 @@ __device__ inline void dq6_k_dec(const ulong* hdr, const ulong* raw, uint j, uin
 #define GEMM_DIRECT(NAME, SB_BYTES, HDR, LOAD, DEC, ID, ARGS, NTOK, PARTS)                     \
 extern "C" __global__ void NAME(const uchar* w, ulong w_off, ulong stride, const uint* perm,   \
                                 const uint* start, const uint* xh, uint x_div, float* y,       \
-                                ulong y_off, uint rows, uint cols, uint row_bytes ARGS) {      \
+                                ulong y_off, uint rows, uint cols, uint row_bytes ARGS) { PDL_WAIT();      \
     __shared__ uint xt[32 * GE_S];                                                             \
     __shared__ uint pr[32];                                                                    \
     uint ntt = ID ? 1 : ((NTOK) + 31) / 32, part = ID ? 0 : blockIdx.y / ntt;                  \
@@ -3427,7 +3438,7 @@ GEMM_DIRECT(gemm_q6_k_direct_id, 210, gq6_k_hdr, dq6_k_load, dq6_k_dec, 1, , 0, 
 #define ATTN_SCORES_H(NAME, AT_S)                                                              \
 extern "C" __global__ void NAME(const float* q, const float* kc, float* scores, uint n_head,   \
                                 uint n_kv, uint head_dim, uint n_pos, uint kv_dim,             \
-                                uint max_ctx, float scale, uint tok0, uint n_tok) {            \
+                                uint max_ctx, float scale, uint tok0, uint n_tok) { PDL_WAIT();            \
     __shared__ uint kt[32 * AT_S];                                                             \
     __shared__ uint qt[32 * AT_S];                                                             \
     uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = 32 / g_n;                               \
@@ -3512,7 +3523,7 @@ ATTN_SCORES_H(attn_scores_h256, 132)
 extern "C" __global__ void attn_pv_h(const float* scores, const float* vc, float* out,
                                      uint n_head, uint n_kv, uint head_dim, uint n_pos,
                                      uint kv_dim, uint max_ctx, uint tok0, uint n_tok,
-                                     unsigned short* oh, uint half) {
+                                     unsigned short* oh, uint half) { PDL_WAIT();
     __shared__ uint vt[128 * AV_S];
     __shared__ uint ps[PVH_R * AV_S];
     uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = PVH_R / g_n, t0 = blockIdx.y * tpt;
@@ -3610,7 +3621,7 @@ __device__ inline float block_max(float v, float* red) {
 // 2, written as f16 at xq, for the tensor-core matmuls (a launch of `to_f16` less).
 extern "C" __global__ void rmsnorm(const float* x, ulong x_off, float* out, ulong out_off,
                                    const float* w, uint n, float eps, signed char* xq,
-                                   float* xd, float* xs, uint quant) {
+                                   float* xd, float* xs, uint quant) { PDL_WAIT();
     __shared__ float red[32];
     const float* xr = x + x_off + (ulong)blockIdx.x * n;
     float* o = out + out_off + (ulong)blockIdx.x * n;
@@ -3630,7 +3641,7 @@ extern "C" __global__ void rmsnorm(const float* x, ulong x_off, float* out, ulon
 // = src[t * in_row + h * in_head + in_off + j], for m tokens of nh heads.
 extern "C" __global__ void copy_heads(const float* src, ulong src_off, float* dst, ulong dst_off,
                                       uint m, uint nh, uint w, uint in_row, uint in_head,
-                                      uint in_off, uint out_row, uint out_head, uint out_off) {
+                                      uint in_off, uint out_row, uint out_head, uint out_off) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m * nh * w) return;
     uint j = i % w, r = i / w, h = r % nh, t = r / nh;
@@ -3664,7 +3675,7 @@ extern "C" __global__ void copy_heads(const float* src, ulong src_off, float* ds
 #define MLA_PART (MLA_LAT + 2)
 extern "C" __global__ void attention_mla(const float* q, const float* kc, float* out, uint n_head,
                                          uint n_pos, float scale, uint split, uint part_len,
-                                         float* part) {
+                                         float* part) { PDL_WAIT();
     __shared__ float sq[MLA_H * MLA_QS];
     __shared__ float ps[8 * MLA_H * MLA_K];
     __shared__ float sp[MLA_H * MLA_K];
@@ -3802,7 +3813,7 @@ extern "C" __global__ void mla_rows(const float* kva, ulong kva_off, float* cach
                                     const float* wn, uint n_kv, uint pos_kv, const float* q,
                                     ulong q_off, float* qr, ulong qr_off, uint q_hd, uint n_head,
                                     uint pos_q, uint lat, uint rd, const float* ff, uint has_ff,
-                                    float theta, float eps) {
+                                    float theta, float eps) { PDL_WAIT();
     __shared__ float red[32];
     uint b = blockIdx.x, tid = threadIdx.x, row = lat + rd;
     const float* src;
@@ -3835,7 +3846,7 @@ extern "C" __global__ void mla_rows(const float* kva, ulong kva_off, float* cach
 }
 
 // attention_mla's parts of one token's head blockIdx.x, combined into its output.
-extern "C" __global__ void attention_mla_merge(const float* part, float* out, uint n_parts) {
+extern "C" __global__ void attention_mla_merge(const float* part, float* out, uint n_parts) { PDL_WAIT();
     uint h = blockIdx.x;
     const float* p = part + (ulong)h * n_parts * MLA_PART;
     float mx = NEG_INF, l = 0;
@@ -3850,26 +3861,26 @@ extern "C" __global__ void attention_mla_merge(const float* part, float* out, ui
     }
 }
 
-extern "C" __global__ void axpy(float* a, ulong a_off, const float* b, ulong b_off, uint n, float alpha) {
+extern "C" __global__ void axpy(float* a, ulong a_off, const float* b, ulong b_off, uint n, float alpha) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[a_off + i] += alpha * b[b_off + i];
 }
 
 // Zeroes rows base.. (`rows` of them) of the n tokens at a, `ldy` values each.
-extern "C" __global__ void zero_rows(float* a, ulong a_off, uint ldy, uint base, uint rows, uint n) {
+extern "C" __global__ void zero_rows(float* a, ulong a_off, uint ldy, uint base, uint rows, uint n) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows * n) a[a_off + (ulong)(i / rows) * ldy + base + i % rows] = 0;
 }
 
 // a (n values, rows of m) += b (m values) on every row.
-extern "C" __global__ void add_bias(float* a, ulong a_off, const float* b, uint n, uint m) {
+extern "C" __global__ void add_bias(float* a, ulong a_off, const float* b, uint n, uint m) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[a_off + i] += b[i % m];
 }
 
 // `quant` as for rmsnorm.
 extern "C" __global__ void swiglu(float* g, ulong g_off, const float* u, ulong u_off, uint n,
-                                  signed char* xq, float* xd, float* xs, uint quant) {
+                                  signed char* xq, float* xd, float* xs, uint quant) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float v = g[g_off + i];
@@ -3889,7 +3900,7 @@ extern "C" __global__ void rope(float* x, ulong x_off, const float* ff, uint has
                                 uint head_dim, uint rope_dim, uint pos, float theta, uint neox,
                                 uint heads_per_tok, float* x2, ulong x2_off, uint n_heads2,
                                 uint heads_per_tok2, const uint* posd, float* kdst,
-                                const float* vsrc, float* vdst, uint kv_dim, uint store) {
+                                const float* vsrc, float* vdst, uint kv_dim, uint store) { PDL_WAIT();
     pos += *posd;
     uint half_dim = rope_dim / 2;
     uint gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3930,7 +3941,7 @@ extern "C" __global__ void norm_rope(float* x, ulong x_off, const float* wq, con
                                      float* x2, ulong x2_off, const float* wk,
                                      uint heads_per_tok2, float eps, const uint* posd,
                                      float* kdst, const float* vsrc, float* vdst, uint kv_dim,
-                                     uint n_heads2, uint store) {
+                                     uint n_heads2, uint store) { PDL_WAIT();
     __shared__ float red[32];
     __shared__ float val[1024];
     pos += *posd;
@@ -3987,7 +3998,7 @@ __device__ inline uint warp_min_u(uint v) {
 // and w[] (renormalized to sum to 1 when norm is set). With a shared expert, a token has k + 1
 // weights, the last its sigmoid gate. Takes up to 2048 experts (64 per lane).
 extern "C" __global__ void moe_topk(const float* logits, const float* shared_gate, uint* ids,
-                                    float* w, uint n_expert, uint k, uint norm, uint shared) {
+                                    float* w, uint n_expert, uint k, uint norm, uint shared) { PDL_WAIT();
     // The logits and the chosen weights are kept in shared memory: every pass over device
     // memory would wait out its latency once per read.
     __shared__ float lg[2048];
@@ -4087,7 +4098,7 @@ extern "C" __global__ void moe_topk(const float* logits, const float* shared_gat
 // each token's chosen experts' outputs, combined.
 extern "C" __global__ void moe_combine(float* x, ulong x_off, const float* src, ulong src_off,
                                        const float* w, ulong w_off, uint w_stride, uint n,
-                                       uint m, uint n_tok) {
+                                       uint m, uint n_tok) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * n_tok) return;
     uint t = i / n, j = i % n;
@@ -4106,7 +4117,7 @@ extern "C" __global__ void attention(const float* q, const float* kc, const floa
                                      float* scores, uint n_head, uint n_kv, uint head_dim, uint n_pos,
                                      uint kv_dim, uint max_ctx, float scale, uint tok0,
                                      signed char* xq, float* xd, float* xs, uint quant,
-                                     const uint* posd) {
+                                     const uint* posd) { PDL_WAIT();
     __shared__ float red[32];
     __shared__ float part[1024];
     uint hh = blockIdx.x;
@@ -4176,7 +4187,7 @@ extern "C" __global__ void attention_part(const float* q, const float* kc, const
                                           float* parts, uint n_head, uint n_kv, uint head_dim,
                                           uint n_pos, uint kv_dim, float scale,
                                           const uint* posd, const uint* sel, uint ratio,
-                                          uint keep) {
+                                          uint keep) { PDL_WAIT();
     __shared__ float qs[AP_G * AP_T];
     __shared__ float sc[AP_G * AP_T];
     __shared__ float ev[AP_G * 32];
@@ -4288,7 +4299,7 @@ extern "C" __global__ void attention_part(const float* q, const float* kc, const
 // results rescaled to their common maximum, added and normalized. `quant` as in `attention`.
 extern "C" __global__ void attention_merge(const float* parts, float* out, uint head_dim,
                                            uint n_parts, signed char* xq, float* xd, float* xs,
-                                           uint quant) {
+                                           uint quant) { PDL_WAIT();
     __shared__ float red[32];
     __shared__ float wf[AP_PARTS];
     __shared__ float pa[AP_T];
@@ -4350,7 +4361,7 @@ extern "C" __global__ void attention_merge(const float* parts, float* out, uint 
 extern "C" __global__ void attn_scores(const float* q, const float* kc, float* scores,
                                        uint n_head, uint n_kv, uint head_dim, uint n_pos,
                                        uint kv_dim, uint max_ctx, float scale, uint tok0,
-                                       uint n_tok) {
+                                       uint n_tok) { PDL_WAIT();
     __shared__ float ks[32 * 129];  // rows padded by one, so a warp's reads fall in 32 banks
     __shared__ float qs[32 * 128];
     uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = 32 / g_n;
@@ -4403,7 +4414,7 @@ extern "C" __global__ void attn_scores(const float* q, const float* kc, float* s
 // index) and its incomplete one; the others' weights are 0. At most SM_BITS * 32 blocks.
 #define SM_BITS 2048
 extern "C" __global__ void attn_softmax(float* scores, uint n_head, uint n_pos, uint max_ctx,
-                                        uint tok0, const uint* sel, uint ratio, uint keep) {
+                                        uint tok0, const uint* sel, uint ratio, uint keep) { PDL_WAIT();
     __shared__ float red[32];
     __shared__ uint kept[SM_BITS];
     float* sc = scores + ((ulong)blockIdx.y * n_head + blockIdx.x) * max_ctx;
@@ -4452,7 +4463,7 @@ extern "C" __global__ void attn_softmax(float* scores, uint n_head, uint n_pos, 
     }
 extern "C" __global__ void attn_pv(const float* scores, const float* vc, float* out,
                                    uint n_head, uint n_kv, uint head_dim, uint n_pos,
-                                   uint kv_dim, uint max_ctx, uint tok0, uint n_tok) {
+                                   uint kv_dim, uint max_ctx, uint tok0, uint n_tok) { PDL_WAIT();
     __shared__ float vs[32 * 128];
     __shared__ float ps[32 * 32];
     uint tid = threadIdx.x, g_n = n_head / n_kv, tpt = 32 / g_n, t0 = blockIdx.y * tpt;
@@ -4506,7 +4517,7 @@ extern "C" __global__ void attn_pv(const float* scores, const float* vc, float* 
 extern "C" __global__ void matmul_f32_tiled(const uchar* w, ulong w_off, const float* x,
                                             ulong x_off, float* y, ulong y_off, uint rows,
                                             uint cols, uint n_tok, uint parts, ulong w_stride,
-                                            ulong x_stride, ulong y_stride) {
+                                            ulong x_stride, ulong y_stride) { PDL_WAIT();
     __shared__ float ws[32][33];
     __shared__ float xs[32][33];
     uint hb = blockIdx.z / parts, pz = blockIdx.z % parts;
@@ -4564,7 +4575,7 @@ extern "C" __global__ void matmul_f32_tiled(const uchar* w, ulong w_off, const f
 // rmsnorm, row r taking weight row r % period (Qwen4's residual streams each have their own).
 extern "C" __global__ void rmsnorm_periodic(const float* x, ulong x_off, float* out,
                                             ulong out_off, const float* w, uint n, float eps,
-                                            uint period) {
+                                            uint period) { PDL_WAIT();
     __shared__ float red[32];
     const float* xr = x + x_off + (ulong)blockIdx.x * n;
     float* o = out + out_off + (ulong)blockIdx.x * n;
@@ -4580,7 +4591,7 @@ __device__ inline float sigmoidf(float v) { return 1.0f / (1.0f + expf(-v)); }
 
 // x[t][s][j] = e[t][j]: each token's embedding as all hc of its residual streams.
 extern "C" __global__ void hc_spread(float* x, ulong x_off, const float* e, ulong e_off, uint n,
-                                     uint hc, uint d) {
+                                     uint hc, uint d) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc * d) return;
     x[x_off + i] = e[e_off + (ulong)(i / (hc * d)) * d + i % d];
@@ -4589,7 +4600,7 @@ extern "C" __global__ void hc_spread(float* x, ulong x_off, const float* e, ulon
 // act[t][r] = silu(lo[t][r] inv) for the rank values of rows `stride` apart: the low-rank part
 // of a hyper-connection's map down (its last hc values per row are the streams' weights).
 extern "C" __global__ void hc_silu(const float* lo, ulong lo_off, float* act, ulong act_off,
-                                   uint n, uint rank, uint stride, float inv) {
+                                   uint n, uint rank, uint stride, float inv) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * rank) return;
     float v = lo[lo_off + (ulong)(i / rank) * stride + i % rank] * inv;
@@ -4600,7 +4611,7 @@ extern "C" __global__ void hc_silu(const float* lo, ulong lo_off, float* act, ul
 // zeroes zero[t][j], the block's output row, which the MoE adds into.
 extern "C" __global__ void hc_merge(const float* xn, ulong xn_off, const float* g, ulong g_off,
                                     float* h, ulong h_off, float* zero, ulong z_off, uint n,
-                                    uint d, uint hc, float inv) {
+                                    uint d, uint hc, float inv) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * d) return;
     ulong base = (ulong)(i / d) * hc * d + i % d;
@@ -4614,7 +4625,7 @@ extern "C" __global__ void hc_merge(const float* xn, ulong xn_off, const float* 
 // inv) out[t][j].
 extern "C" __global__ void hc_combine(float* x, ulong x_off, const float* out, ulong out_off,
                                       const float* lo, ulong lo_off, uint n, uint d, uint hc,
-                                      uint rank, uint stride, float inv) {
+                                      uint rank, uint stride, float inv) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc * d) return;
     uint r = i / d, s = r % hc, t = r / hc;
@@ -4628,7 +4639,7 @@ extern "C" __global__ void hc_combine(float* x, ulong x_off, const float* out, u
 // keeps the last keep inputs there for the next pass; `conv_silu_rows` takes the rest.
 extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ulong out_off,
                                      float* tail, const float* w, uint n, uint ch, uint taps,
-                                     uint dil, uint in_stride) {
+                                     uint dil, uint in_stride) { PDL_WAIT();
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     uint keep = (taps - 1) * dil;
@@ -4653,7 +4664,7 @@ extern "C" __global__ void conv_silu(const float* x, ulong x_off, float* out, ul
 // so they run side by side (a thread per channel took a prompt chunk's 512 tokens in order).
 extern "C" __global__ void conv_silu_rows(const float* x, ulong x_off, float* out, ulong out_off,
                                           const float* w, uint n, uint ch, uint taps, uint dil,
-                                          uint in_stride) {
+                                          uint in_stride) { PDL_WAIT();
     uint keep = (taps - 1) * dil;
     ulong i = (ulong)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (ulong)(n - keep) * ch) return;
@@ -4685,7 +4696,7 @@ __device__ inline float col_sum(float v) {
 extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const float* ba,
                                      ulong ba_off, const float* dt_bias, const float* a,
                                      float* S, float* o, ulong o_off, uint n, uint dk, uint n_k,
-                                     uint n_v, uint ch, float eps, float scale) {
+                                     uint n_v, uint ch, float eps, float scale) { PDL_WAIT();
     uint lane = threadIdx.x % 32, c = lane % DN_COLS, g = lane / DN_COLS;
     uint w = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, per_head = dk / DN_COLS;
     if (w >= n_v * per_head) return;
@@ -4754,7 +4765,7 @@ extern "C" __global__ void delta_net(const float* qkv, ulong qkv_off, const floa
 extern "C" __global__ void delta_prep(const float* qkv, ulong qkv_off, const float* ba,
                                       ulong ba_off, const float* dt_bias, const float* a,
                                       float* sc, uint n, uint dk, uint n_k, uint n_v, uint ch,
-                                      float eps, float scale) {
+                                      float eps, float scale) { PDL_WAIT();
     __shared__ float qs[DN_C][DN_K + 1], ks[DN_C][DN_K + 1], A[DN_C][DN_C + 1];
     __shared__ float lg[DN_C], beta[DN_C];
     uint h = blockIdx.x, c = blockIdx.y, kh = h % n_k, tid = threadIdx.x, nt = blockDim.x;
@@ -4838,7 +4849,7 @@ extern "C" __global__ void delta_prep(const float* qkv, ulong qkv_off, const flo
 
 // 128 threads a block, which holds its DN_BC columns of the head's state in shared memory.
 extern "C" __global__ void delta_chunks(const float* sc, float* S, float* o, ulong o_off,
-                                        uint n, uint dk, uint n_v) {
+                                        uint n, uint dk, uint n_v) { PDL_WAIT();
     __shared__ float Ss[DN_K][DN_BC + 1], D[DN_C][DN_BC], Ws[DN_C * DN_K], Qs[DN_C * DN_K];
     uint h = blockIdx.x, j0 = blockIdx.y * DN_BC, tid = threadIdx.x;
     uint chunks = (n + DN_C - 1) / DN_C;
@@ -4898,7 +4909,7 @@ extern "C" __global__ void delta_chunks(const float* sc, float* S, float* o, ulo
 // norm and sigmoid(z), in place.
 extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulong z_off,
                                       const float* norm, uint n_v, uint dk, uint zstride,
-                                      float eps) {
+                                      float eps) { PDL_WAIT();
     __shared__ float red[32];
     uint t = blockIdx.x / n_v, h = blockIdx.x % n_v, j = threadIdx.x;
     bool on = j < dk;
@@ -4915,7 +4926,7 @@ extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulo
 // t * in_row + h * in_head + in_off (Qwen4's attention gate, interleaved with the queries).
 extern "C" __global__ void mul_sigmoid_heads(float* a, ulong a_off, const float* b, ulong b_off,
                                              uint m, uint nh, uint w, uint in_row, uint in_head,
-                                             uint in_off) {
+                                             uint in_off) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m * nh * w) return;
     uint j = i % w, r = i / w, hh = r % nh, t = r / nh;
@@ -4926,7 +4937,7 @@ extern "C" __global__ void mul_sigmoid_heads(float* a, ulong a_off, const float*
 // rd, gated[r] = value[r / hc] sigmoid(sign(s) sqrt(max(|s|, 1e-6))).
 extern "C" __global__ void ple_gate(const float* key, ulong k_off, const float* query,
                                     ulong q_off, const float* value, ulong v_off, float* gated,
-                                    ulong g_off, uint d, uint hc, float rd) {
+                                    ulong g_off, uint d, uint hc, float rd) { PDL_WAIT();
     __shared__ float red[32];
     ulong at = (ulong)blockIdx.x * d;
     float s = 0;
@@ -4944,7 +4955,7 @@ extern "C" __global__ void ple_gate(const float* key, ulong k_off, const float* 
 // Block first + blockIdx.x's key: the mean of its `ratio` positions' raw keys, normed by `w` and
 // rotated (NeoX) to the block's first position, as the CPU does.
 extern "C" __global__ void index_pool(const float* raw, const float* w, float* blocks, uint first,
-                                      uint ratio, uint di, uint rope_dim, float theta, float eps) {
+                                      uint ratio, uint di, uint rope_dim, float theta, float eps) { PDL_WAIT();
     __shared__ float red[32];
     uint b = first + blockIdx.x;
     const float* r = raw + (ulong)b * ratio * di;
@@ -4982,7 +4993,7 @@ extern "C" __global__ void index_pool(const float* raw, const float* w, float* b
 // of max(q_h . block, 0), scaled; -inf for blocks not complete at the query's position.
 extern "C" __global__ void index_scores(const float* q, ulong q_off, const float* blocks,
                                         float* scores, uint pos, uint ratio, uint stride,
-                                        uint heads, uint di, float scale) {
+                                        uint heads, uint di, float scale) { PDL_WAIT();
     uint b = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (b >= stride) return;
     float* out = scores + (ulong)t * stride + b;
@@ -5043,7 +5054,7 @@ __device__ inline uint block_scan(uint v, uint* sums) {
 // every block while there are no more than `keep`. The keep-th best score is found 4 bits at a
 // time (radix select), then each thread writes its share of the blocks in order.
 extern "C" __global__ void index_topk(const float* scores, uint* sel, uint pos, uint ratio,
-                                      uint stride, uint keep) {
+                                      uint stride, uint keep) { PDL_WAIT();
     __shared__ uint hist[16];
     __shared__ uint pick[2];
     __shared__ uint sums[64];
@@ -5114,7 +5125,7 @@ extern "C" __global__ void attention_sparse(const float* q, ulong q_off, const f
                                             const float* vc, float* part, float* res,
                                             ulong res_off, const uint* sel, uint n_head,
                                             uint n_kv, uint hd, uint pos, uint kv_dim,
-                                            float scale, uint ratio, uint keep, uint n_parts) {
+                                            float scale, uint ratio, uint keep, uint n_parts) { PDL_WAIT();
     __shared__ float sc[SPARSE_CHUNK];
     __shared__ float4 pv[SPARSE_CHUNK / 2];
     __shared__ float red[32];
