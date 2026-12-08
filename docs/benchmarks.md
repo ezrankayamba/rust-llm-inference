@@ -3,6 +3,54 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-08: CUDA decode with programmatic dependent launch (RTX 5090)
+
+Nsight (2026-12-07 traces): a Qwen4 token's kernels took 4.37 ms of a 4.81 ms token, with a
+gap of ~4.7 us after every 16th kernel; llama.cpp 74e7f44's kernels overlap (PDL on by
+default: `cudaLaunchAttributeProgrammaticStreamSerialization`, `cudaGridDependencySynchronize`
+at a kernel's start). A probe graph of dependent kernels on 170 blocks (`pdl_probe`, not
+kept): 1.03 -> 0.60 us a kernel for empty ones, 1.30 -> 0.99 at ~1 us of work, 2.19 -> 1.94
+at ~2 us; also issuing `griddepcontrol.launch_dependents` at the start a further 0.1 us. The
+host's `cuGraphLaunch` of 354 nodes returned in 25 us against 110-262, with or without a node
+updated before each launch.
+
+Every kernel now begins with `PDL_WAIT` (`griddepcontrol.wait`), the four compiles are for
+compute_90 at least where the GPU has it, and launches go through `cuLaunchKernelEx` with the
+attribute (`RLI_CUDA_PDL=0`: as before). Decode logits per token are identical bit for bit
+in every mode (Qwen3-0.6B-Q8_0, Qwen4; sha256 of `dump_logits --per-token`); batched ones
+differ from run to run in any mode, as before. CUDA tests pass. `bench`, alternated with
+15 s rests, nvidia-smi medians while busy:
+
+| | PDL off | compile for 9.0 only | PDL | PDL and trigger at start |
+|---|---:|---:|---:|---:|
+| Qwen4 tg128 | 207.8, 207.2 | 208.2, 207.9 | 210.8, 210.9 [2917 MHz, 95%, 383 W] | 202.9, 202.6 |
+| Qwen4 tg512 | 208.7, 208.8 | 209.3, 209.4 | 212.8, 212.8 [2910 MHz, 95%, 390 W] | 208.1, 207.9 |
+| Qwen4 pp512 | 9975, 10101 | 10115, 10109 | 10083, 10125 | 9556, 9534 |
+| Qwen3-0.6B-Q8_0 tg128 | 650.3, 634.4 | 642.1, 634.9 | 666.4, 666.5 [2925 MHz, 89%, 293 W] | 453.3, 451.4 |
+
+| | PDL off | PDL |
+|---|---:|---:|
+| Qwen3-30B-A3B tg128 | 346.7, 347.2 | 352.3, 352.7 [2925 MHz, 92%] |
+| Llama-3.2-1B tg128 | 991.2, 993.0 | 1010.0, 986.4 |
+| Llama-3.2-1B tg128 (a later run) | 955.2, 954.1 | 1007.7, 992.2 |
+| Mistral-7B tg128 | 270.0, 269.3 | 268.3, 268.3 [2917 MHz, 95%, 449 W] |
+| Mistral-7B tg128 (a later run) | 270.4, 270.1 | 269.3, 268.4 |
+| Mistral-7B pp512 | 13860, 14007 | 14143, 14005 |
+| Llama-3.2-1B pp512 | 63690, 65623 | 64809, 66825 (± 2000-2600) |
+
+Qwen4 decode +1.6-1.9%, the other MoE +1.6%, Qwen3-0.6B +2.5-5%, prompts level; Mistral-7B
+decode 0.4-0.6% slower in all four rounds. Nsight on Mistral: a token's kernels span 3.651 ->
+3.555 ms, but the first kernel starts ~335 us after the token's uploads where it started
+~70 us after (nsys inflates both); launching the graph's first kernel without the attribute
+changed nothing (268.1, 269.0). Not found; kept, as the gain elsewhere is larger. The trigger
+is left out.
+
+Against llama.cpp (`q4bench6.py`, Qwen4, 3 rounds each warmed up, 30 s rests): tg128 rli
+210.2, 210.7, 210.5 [2910 MHz, 94-95%, 383-386 W, 45-47 C] against 187.6 ± 7.4, 189.8 ± 13.9,
+191.2 ± 11.3 [2925 MHz, 92-95%, 313-320 W]: 1.10-1.12; tg512 212.6, 213.0, 213.0 against
+195.1, 193.0, 194.7: 1.09-1.10 (were 1.06-1.08; llama.cpp also ran ~2% lower than on
+2026-12-07). VRAM above idle: rli 19.9 GB, llama.cpp 20.1-20.5.
+
 ## 2026-12-07: Qwen4-35B-A3B decode on CUDA: Q8_0 matvec steps read ahead, which did not gain (RTX 5090)
 
 Nsight on main (0398a34, `--cuda-graph-trace=node`, kernel times only): a decoded token's kernels

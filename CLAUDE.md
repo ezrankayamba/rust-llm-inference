@@ -365,7 +365,11 @@ Design points that span files:
   under WDDM and growing with its nodes, is most of what is left between tokens); a pass whose launches differ is captured anew,
   and one that reads back mid-pass (CPU-routed MoE) can't be replayed. Qwen4's decode walks
   the next token's graph while this one runs (`Gpu::prepare_graph`, `launch_prepared`; a launch
-  already queued keeps its arguments): the walk was 202 us a token with the GPU idle (+4.2%). Prompt chunks of any
+  already queued keeps its arguments): the walk was 202 us a token with the GPU idle (+4.2%).
+  From compute capability 9.0 every launch is a programmatic dependent launch (`cuLaunchKernelEx`,
+  `RLI_CUDA_PDL=0` turns it off): a kernel starts while the one before it finishes, and every
+  kernel begins with `PDL_WAIT`, so a new kernel needs it too, before it reads anything (decode
+  +1.6-5% on Qwen4, the MoE models and Qwen3-0.6B, Mistral-7B 0.5% slower; 2026-12-08). Prompt chunks of any
   length have a graph per length too (`GRAPH_TOKENS`; +3-14% up to 32 tokens on the A100,
   and on an RTX 5090 under Windows, where a launch costs 8-10 us, Mistral-7B +19% at 48
   tokens, +7% at 128, +1% at 512, Llama-3.2-1B +55%, +21%, +7%), captured the second
