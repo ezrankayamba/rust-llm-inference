@@ -680,9 +680,13 @@ impl Gpu {
             .iter()
             .map(|&(t, n)| Ok((t, func(&format!("{n}_id"))?)))
             .collect::<Result<_, String>>()?;
+        // Q8_0's int8 matvec (`RLI_CUDA_Q8_MVQ=0` keeps the f32 one).
+        let q8 = std::env::var("RLI_CUDA_Q8_MVQ").as_deref() != Ok("0");
+        let q8 = q8.then_some((GgmlType::Q8_0, "mmq_q8_0"));
         let mvq = MMQ_KERNELS
             .iter()
             .chain(&[(GgmlType::NVFP4, "mmq_nvfp4")])
+            .chain(q8.as_ref())
             .map(|&(t, n)| {
                 let n = n.replace("mmq", "mvq");
                 Ok((t, func(&n)?, func(&format!("{n}_pair"))?))
@@ -859,6 +863,18 @@ impl Gpu {
     pub fn has_int8(&self, ty: GgmlType, cols: usize, offset: usize) -> bool {
         let nvfp4 = ty == GgmlType::NVFP4 && cols.is_multiple_of(256);
         (Self::has_matmul_q(ty, cols) || nvfp4) && self.device_offset(offset, 1).is_multiple_of(16)
+    }
+
+    /// Whether the int8 matvecs (`mvq_*`) can run the matrix: [`Gpu::has_int8`], or Q8_0 of
+    /// whole 256-column super-blocks at an even address (its kernel reads 2 bytes at a time).
+    fn has_mvq(&self, ty: GgmlType, cols: usize, offset: usize) -> bool {
+        if ty == GgmlType::Q8_0 {
+            let q8 = self.mvq.iter().any(|(t, ..)| *t == ty);
+            return q8
+                && cols.is_multiple_of(256)
+                && self.device_offset(offset, 1).is_multiple_of(2);
+        }
+        self.has_int8(ty, cols, offset)
     }
 
     pub fn alloc_half(&self, n: usize) -> GpuHalf {
@@ -1588,13 +1604,16 @@ pub struct Batch<'a> {
 impl<'a> Batch<'a> {
     /// Whether [`Batch::matmul_q`] takes the matrix over `n_tok` tokens: [`Gpu::has_int8`],
     /// and for NVFP4 from [`MMQ_MIN_TOKENS`] only on the lean kernels, its one int8 matmul.
-    /// Q8_0 has only the lean matmul (`mmk_q8_0_*`, a step a row's 4 blocks): its f16 GEMM
-    /// wrote each matrix out every chunk (`dequant` 10% of a Qwen4 prompt on an RTX 5090), and
-    /// an int8 matvec was slower than the f32 one in decode.
+    /// Q8_0 has the lean matmul (`mmk_q8_0_*`, a step a row's 4 blocks; its f16 GEMM wrote
+    /// each matrix out every chunk, `dequant` 10% of a Qwen4 prompt on an RTX 5090) and,
+    /// under that many tokens, the int8 matvec ([`Gpu::has_mvq`]).
     pub fn has_int8(&self, ty: GgmlType, cols: usize, offset: usize, n_tok: usize) -> bool {
         let lean = || self.gpu.mmk.iter().any(|(t, ..)| *t == ty);
         if ty == GgmlType::Q8_0 {
-            return n_tok >= MMQ_MIN_TOKENS && cols.is_multiple_of(128) && lean();
+            if n_tok < MMQ_MIN_TOKENS {
+                return self.gpu.has_mvq(ty, cols, offset);
+            }
+            return cols.is_multiple_of(128) && lean();
         }
         self.gpu.has_int8(ty, cols, offset)
             && (ty != GgmlType::NVFP4 || n_tok < MMQ_MIN_TOKENS || lean())
@@ -2484,7 +2503,7 @@ impl<'a> Batch<'a> {
         add: bool,
         second: Option<(usize, At<'_>)>,
     ) {
-        assert!(self.gpu.has_int8(ty, cols, offset) && rows > 0 && n > 0 && x_div > 0);
+        assert!(self.gpu.has_mvq(ty, cols, offset) && rows > 0 && n > 0 && x_div > 0);
         assert!(
             ids.0.len() >= n
                 && x_stride.is_multiple_of(32)
@@ -2498,7 +2517,7 @@ impl<'a> Batch<'a> {
         // The kernel adds the second stack's distance to the offset, modulo 2^64.
         let second_offset = second.map(|(offset2, _)| offset2);
         let second = second.map(|(offset2, y2)| {
-            assert!(self.gpu.has_int8(ty, cols, offset2));
+            assert!(self.gpu.has_mvq(ty, cols, offset2));
             assert!(y2.1 + (n - 1) * y_stride + rows <= y2.0.len());
             let w2 = self.gpu.device_offset(offset2, span) as u64;
             (w2.wrapping_sub(w_off), y2)
@@ -2612,12 +2631,20 @@ impl<'a> Batch<'a> {
                 a.arg(&scales[1]);
             }
         }
-        let mut cfg = grid2(
-            rows.div_ceil(MATVEC_ROWS_PER_BLOCK),
-            n,
-            (MATVEC_ROWS_PER_BLOCK * 32) as u32,
-        );
-        cfg.grid_dim.2 = 1 + second.is_some() as u32;
+        let z = 1 + second.is_some() as u32;
+        // Q8_0 takes a block of 8 warps per row where blocks of 4 rows would leave
+        // multiprocessors idle, as the f32 matvec does.
+        let blocks = rows.div_ceil(MATVEC_ROWS_PER_BLOCK) * n * z as usize;
+        let mut cfg = if ty == GgmlType::Q8_0 && blocks < self.gpu.gemm_room.0 {
+            grid2(rows, n, 256)
+        } else {
+            grid2(
+                rows.div_ceil(MATVEC_ROWS_PER_BLOCK),
+                n,
+                (MATVEC_ROWS_PER_BLOCK * 32) as u32,
+            )
+        };
+        cfg.grid_dim.2 = z;
         self.launch(a, cfg);
     }
 
@@ -2891,7 +2918,7 @@ impl<'a> Batch<'a> {
     }
 
     /// RMS-normalizes `rows` rows of `n` from `x` into `out` (may alias), row `r` taking row
-    /// `r % period` of `w`'s `period` rows of weights.
+    /// `r % period` of `w`'s `period` rows of weights; with `quant`, also quantized there.
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_periodic(
         &mut self,
@@ -2902,6 +2929,7 @@ impl<'a> Batch<'a> {
         n: usize,
         period: usize,
         eps: f32,
+        quant: Option<&GpuQ>,
     ) {
         assert!(rows >= 1 && period >= 1 && n * period <= w.len());
         assert!(x.1 + rows * n <= x.0.len() && out.1 + rows * n <= out.0.len());
@@ -2915,6 +2943,8 @@ impl<'a> Batch<'a> {
             .arg(&n_u)
             .arg(&eps)
             .arg(&p_u);
+        let (q, mode) = self.quant_out(quant, rows * n, n);
+        l.arg(&q.q).arg(&q.d).arg(&q.s).arg(&mode);
         let threads = (n.next_multiple_of(32) as u32).min(REDUCE_THREADS);
         self.launch(l, grid(rows, threads));
     }
@@ -2939,6 +2969,7 @@ impl<'a> Batch<'a> {
         self.launch(l, grid(len.div_ceil(ELT_THREADS), ELT_THREADS as u32));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn hc_silu(
         &mut self,
         lo: At<'_>,
@@ -2947,6 +2978,7 @@ impl<'a> Batch<'a> {
         rank: usize,
         stride: usize,
         inv: f32,
+        quant: Option<&GpuQ>,
     ) {
         assert!(n >= 1 && rank <= stride && lo.1 + (n - 1) * stride + rank <= lo.0.len());
         assert!(act.1 + n * rank <= act.0.len());
@@ -2961,6 +2993,8 @@ impl<'a> Batch<'a> {
             .arg(&r_u)
             .arg(&s_u)
             .arg(&inv);
+        let (q, mode) = self.quant_out(quant, n * rank, rank);
+        l.arg(&q.q).arg(&q.d).arg(&q.s).arg(&mode);
         self.launch(
             l,
             grid((n * rank).div_ceil(ELT_THREADS), ELT_THREADS as u32),
@@ -2968,7 +3002,7 @@ impl<'a> Batch<'a> {
     }
 
     /// `h[t] = sum_s xn[t][s] * sigmoid(g[t][s]) / hc` over `hc` streams of `d` for `n` rows,
-    /// and `zero[t] = 0`.
+    /// with `quant` also quantized there, and `zero[t] = 0`.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_merge(
         &mut self,
@@ -2979,6 +3013,7 @@ impl<'a> Batch<'a> {
         n: usize,
         d: usize,
         hc: usize,
+        quant: Option<&GpuQ>,
     ) {
         let wide = n * hc * d;
         assert!(xn.1 + wide <= xn.0.len() && g.1 + wide <= g.0.len());
@@ -2998,6 +3033,8 @@ impl<'a> Batch<'a> {
             .arg(&d_u)
             .arg(&hc_u)
             .arg(&inv);
+        let (q, mode) = self.quant_out(quant, n * d, d);
+        l.arg(&q.q).arg(&q.d).arg(&q.s).arg(&mode);
         self.launch(l, grid((n * d).div_ceil(ELT_THREADS), ELT_THREADS as u32));
     }
 
@@ -3093,7 +3130,8 @@ impl<'a> Batch<'a> {
     /// logits per value head; `s` is the state (a `dk x dk` matrix per value head), updated in
     /// place; `o` gets each token's normed, gated output. Passes of [`DN_CHUNK`]+ tokens take
     /// the chunked form, in `scratch` of [`DeltaShape::scratch`] values: a prompt chunk's
-    /// tokens one at a time were 16% of a 512-token prompt on an RTX 5090.
+    /// tokens one at a time were 16% of a 512-token prompt on an RTX 5090. With `quant`, `o`
+    /// is quantized there too.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_net(
         &mut self,
@@ -3109,6 +3147,7 @@ impl<'a> Batch<'a> {
         n: usize,
         sh: DeltaShape,
         scratch: &GpuBuf,
+        quant: Option<&GpuQ>,
     ) {
         let DeltaShape { dk, n_k, n_v, eps } = sh;
         let (vd, ch) = (dk * n_v, dk * (2 * n_k + n_v));
@@ -3196,11 +3235,14 @@ impl<'a> Batch<'a> {
             l.arg(v);
         }
         l.arg(&eps);
+        let (q, mode) = self.quant_out(quant, n * vd, dk);
+        l.arg(&q.q).arg(&q.d).arg(&q.s).arg(&mode);
         self.launch(l, grid(n * n_v, dk.next_multiple_of(32) as u32));
     }
 
     /// `a *= sigmoid(b)` for `m` tokens of `nh` heads of `w` values: `a` contiguous, `b` laid
-    /// out as `from`.
+    /// out as `from`; with `quant`, `a` is quantized there too.
+    #[allow(clippy::too_many_arguments)]
     pub fn mul_sigmoid_heads(
         &mut self,
         a: At<'_>,
@@ -3209,6 +3251,7 @@ impl<'a> Batch<'a> {
         m: usize,
         nh: usize,
         w: usize,
+        quant: Option<&GpuQ>,
     ) {
         let last = (m - 1) * from.row + (nh - 1) * from.head + from.off + w;
         assert!(m >= 1 && nh >= 1 && b.1 + last <= b.0.len() && a.1 + m * nh * w <= a.0.len());
@@ -3220,6 +3263,8 @@ impl<'a> Batch<'a> {
         for v in &dims {
             l.arg(v);
         }
+        let (q, mode) = self.quant_out(quant, m * nh * w, w);
+        l.arg(&q.q).arg(&q.d).arg(&q.s).arg(&mode);
         self.launch(
             l,
             grid((m * nh * w).div_ceil(ELT_THREADS), ELT_THREADS as u32),
@@ -4115,7 +4160,8 @@ mod tests {
         }
     }
 
-    /// Q8_0 has only the lean matmul, so it takes the sizes of 8+ tokens, where the GPU has it.
+    /// Q8_0 has the int8 matvec under 8 tokens and the lean matmul from there, where the GPU
+    /// has it.
     #[test]
     fn matmul_q_matches_f32_matmul() {
         let types = [
@@ -4134,6 +4180,8 @@ mod tests {
             (130, 768, 30),
             // Enough work for the lean kernels' 128-token blocks on up to 180 multiprocessors.
             (1100, 2560, 200),
+            // Enough rows for the matvecs' blocks of 4 rows, not 8 warps a row.
+            (1100, 2560, 1),
         ]
         .into_iter()
         .flat_map(|size| types.map(|t| (size, t)))
@@ -4157,7 +4205,7 @@ mod tests {
 
             let gpu = Gpu::new(&w, &[(0, w.len())]).expect("CUDA device");
             let lean = gpu.mmk.iter().any(|(t, ..)| *t == ty);
-            if ty == GgmlType::Q8_0 && (n < MMQ_MIN_TOKENS || !lean) {
+            if ty == GgmlType::Q8_0 && n >= MMQ_MIN_TOKENS && !lean {
                 continue;
             }
             let (xb, xq) = (gpu.upload(&x), gpu.alloc_q(n * cols));
@@ -4729,6 +4777,73 @@ mod tests {
     /// activations are whole numbers that include 127, which int8 holds exactly, so only float
     /// rounding separates them. Steps of 8 units of 256 columns and row tiles are left partly
     /// filled. Needs an NVIDIA GPU.
+    /// Q8_0's int8 matvecs, in blocks of 8 warps a row (37 rows) and of 4 rows a block (1100),
+    /// over activations that every block scales by 1, so that the CPU's int8 path is exact.
+    #[test]
+    fn q8_0_int8_matvecs_match_the_cpu() {
+        let ty = GgmlType::Q8_0;
+        for (rows, cols) in [(37, 768), (1100, 512)] {
+            let mut seed = 9u32;
+            let mut next = move || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed >> 8
+            };
+            let len = rows * ty.row_bytes(cols);
+            let mut w: Vec<u8> = (0..2 * len).map(|_| next() as u8).collect();
+            for b in w.chunks_exact_mut(ty.block_bytes()) {
+                b[1] = 0x24 | (b[1] & 3); // an f16 scale in [2^-6, 2^-5)
+            }
+            let gpu = Gpu::new(&w, &[(0, w.len())]).expect("CUDA device");
+            let n = 3;
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| match i % 32 {
+                    7 => 127.0,
+                    _ => (next() % 255) as f32 - 127.0,
+                })
+                .collect();
+            let want: Vec<Vec<f32>> = (0..2)
+                .map(|m| {
+                    let q = crate::QMatrix::new(ty, rows, cols, &w[m * len..(m + 1) * len]);
+                    let mut y = vec![0f32; n * rows];
+                    for (xt, yt) in x.chunks_exact(cols).zip(y.chunks_exact_mut(rows)) {
+                        q.matvec_with(xt, yt, true);
+                    }
+                    y
+                })
+                .collect();
+            let (xb, xq) = (gpu.upload(&x), gpu.alloc_q(n * cols));
+            let (one, many, pair) = (gpu.alloc(rows), gpu.alloc(n * rows), gpu.alloc(2 * rows));
+            let mut b = gpu.batch();
+            assert!(b.has_int8(ty, cols, 0, n));
+            b.quantize(At(&xb, 0), n * cols, &xq);
+            b.matmul_q(ty, rows, cols, 0, &xq, At(&one, 0), 1, false);
+            // Twice the product: stored, then added.
+            b.matmul_q(ty, rows, cols, 0, &xq, At(&many, 0), n, false);
+            b.matmul_q(ty, rows, cols, 0, &xq, At(&many, 0), n, true);
+            b.matvec_q_pair(ty, rows, cols, [0, len], &xq, At(&pair, 0));
+            b.finish();
+            let read = |buf: &GpuBuf, len| {
+                let mut v = vec![0f32; len];
+                gpu.read(buf, &mut v);
+                v
+            };
+            let check = |what: &str, got: &[f32], want: &[f32], k: f32| {
+                for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                    let w = k * w;
+                    assert!(
+                        (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                        "{rows}x{cols} {what} [{i}]: {g} vs {w}"
+                    );
+                }
+            };
+            check("one token", &read(&one, rows), &want[0][..rows], 1.0);
+            check("3 tokens, added", &read(&many, n * rows), &want[0], 2.0);
+            let p = read(&pair, 2 * rows);
+            check("pair, first", &p[..rows], &want[0][..rows], 1.0);
+            check("pair, second", &p[rows..], &want[1][..rows], 1.0);
+        }
+    }
+
     #[test]
     fn nvfp4_int8_kernels_match_the_cpu() {
         let ty = GgmlType::NVFP4;
@@ -5121,7 +5236,8 @@ mod tests {
                     for t in 0..n {
                         let (q, zt) = (At(&qkv, t * ch), At(&z, t * vd));
                         let (bt, ot) = (At(&ba, t * 2 * n_v), At(&o, t * vd));
-                        b.delta_net(q, zt, vd, bt, &dt_bias, &a, &norm, &s, ot, 1, sh, &scratch);
+                        let sc = &scratch;
+                        b.delta_net(q, zt, vd, bt, &dt_bias, &a, &norm, &s, ot, 1, sh, sc, None);
                     }
                 } else {
                     let (q, zt, bt) = (At(&qkv, 0), At(&z, 0), At(&ba, 0));
@@ -5138,6 +5254,7 @@ mod tests {
                         n,
                         sh,
                         &scratch,
+                        None,
                     );
                 }
                 b.finish();

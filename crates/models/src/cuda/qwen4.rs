@@ -12,7 +12,8 @@
 //! is simply written again).
 
 use super::{
-    Cuda, Fed, GraphSlot, Kv, SCORE_BUDGET, Scratch, experts_of, gpu_routes, mm_each, moe,
+    Cuda, Fed, GraphSlot, Kv, SCORE_BUDGET, Scratch, experts_of, gpu_routes, mm_each, moe, wants_q,
+    wants_q_stacked,
 };
 use crate::backend::BackendError;
 use crate::config::Qwen4 as Config4;
@@ -535,7 +536,7 @@ pub(super) fn forward(
 /// matrices were 21% of a 4096-token prompt on an RTX 5090. The indexer's projections don't
 /// (`mm_each`): they pick the blocks sparse attention keeps, which a 512-token check of the
 /// rest can't reach. Models whose weights are all BF16 are a reference and keep f32
-/// activations.
+/// activations. `fed` as in `mm_each`.
 #[allow(clippy::too_many_arguments)]
 fn mm4(
     b: &mut Batch<'_>,
@@ -545,10 +546,10 @@ fn mm4(
     ys: &[At<'_>],
     n: usize,
     int8: bool,
+    mut fed: Fed,
 ) {
     let gemm = |w: &Weight| int8 && w.ty == GgmlType::BF16 && b.has_gemm(w.ty, w.cols, n);
     let (half, rest): (Vec<_>, Vec<_>) = ws.iter().zip(ys).partition(|(w, _)| gemm(w));
-    let mut fed = Fed::No;
     if !half.is_empty() {
         b.to_f16(x, n * ws[0].cols, &s.xh);
         fed = Fed::Half;
@@ -563,8 +564,10 @@ fn mm4(
     }
 }
 
-/// Mixes the streams of `n` tokens at `x` into one input each, at `s.xb`, and zeroes
-/// `bf.out`; `bf.lo` keeps each stream's output weight.
+/// Mixes the streams of `n` tokens at `x` into one input each, at `s.xb` (and quantized into
+/// `s.xq` too where `fed` says so), and zeroes `bf.out`; `bf.lo` keeps each stream's output
+/// weight. Each kernel quantizes its result for an int8 matrix after it, which then has no
+/// launch of its own for that.
 #[allow(clippy::too_many_arguments)]
 fn hc_mix(
     b: &mut Batch<'_>,
@@ -575,13 +578,31 @@ fn hc_mix(
     x: At<'_>,
     n: usize,
     (q, d, eps, int8): (&Config4, usize, f32, bool),
+    fed: Fed,
 ) {
     let (xn, lo, act, g) = (At(&bf.xn, 0), At(&bf.lo, 0), At(&bf.act, 0), At(&bf.g, 0));
-    b.rmsnorm_periodic(x, xn, norm, n * q.hc, d, q.hc, eps);
-    mm4(b, s, &[&mix.down], xn, &[lo], n, int8);
-    b.hc_silu(lo, act, n, mix.up.cols, mix.down.rows, 1.0 / q.hc as f32);
-    mm4(b, s, &[&mix.up], act, &[g], n, int8);
-    b.hc_merge(xn, g, At(&s.xb, 0), At(&bf.out, 0), n, d, q.hc);
+    let down = fed_q(b, &mix.down, n, int8);
+    b.rmsnorm_periodic(x, xn, norm, n * q.hc, d, q.hc, eps, down.q(s));
+    mm4(b, s, &[&mix.down], xn, &[lo], n, int8, down);
+    let up = fed_q(b, &mix.up, n, int8);
+    let inv = 1.0 / q.hc as f32;
+    b.hc_silu(lo, act, n, mix.up.cols, mix.down.rows, inv, up.q(s));
+    mm4(b, s, &[&mix.up], act, &[g], n, int8, up);
+    b.hc_merge(xn, g, At(&s.xb, 0), At(&bf.out, 0), n, d, q.hc, fed.q(s));
+}
+
+/// `Fed::Q` where the matrices `ws` multiply their input in int8, else `Fed::No`: what the
+/// kernel that makes that input should write besides the f32.
+fn fed_for(b: &Batch<'_>, ws: &[&Weight], n: usize, int8: bool) -> Fed {
+    if wants_q(b, ws, n, int8) {
+        Fed::Q
+    } else {
+        Fed::No
+    }
+}
+
+fn fed_q(b: &Batch<'_>, w: &Weight, n: usize, int8: bool) -> Fed {
+    fed_for(b, &[w], n, int8)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -621,10 +642,10 @@ fn run(
                 int8,
                 Fed::No,
             );
-            b.rmsnorm_periodic(x, xn, &gp.norm_query, n * q.hc, d, q.hc, eps);
-            b.rmsnorm_periodic(key, key, &gp.norm_key, n * q.hc, d, q.hc, eps);
+            b.rmsnorm_periodic(x, xn, &gp.norm_query, n * q.hc, d, q.hc, eps, None);
+            b.rmsnorm_periodic(key, key, &gp.norm_key, n * q.hc, d, q.hc, eps, None);
             b.ple_gate(key, xn, val, gated, n * q.hc, d, q.hc);
-            b.rmsnorm_periodic(gated, normed, &gp.norm_conv, n * q.hc, d, q.hc, eps);
+            b.rmsnorm_periodic(gated, normed, &gp.norm_conv, n * q.hc, d, q.hc, eps, None);
             let tail = st.ple_tail.as_ref().expect("n-gram conv tail");
             b.conv_silu(
                 normed, wide, key, tail, &gp.conv, n, wide, pc.conv, pc.ngram,
@@ -632,7 +653,13 @@ fn run(
             b.add(x, gated, n * wide);
             b.add(x, key, n * wide);
         }
-        hc_mix(b, s, bf, &layer.hc_attn, &g.hc_attn, x, n, shape);
+        // The mixer's input matrices: those of its first launch, or several over one input.
+        let first: Vec<&Weight> = match &layer.mixer {
+            Mixer::Delta(dl) => vec![&dl.qkvz, &dl.ba],
+            Mixer::Attn(a) => vec![&a.wq, &a.wk, &a.wv],
+        };
+        let fed = fed_for(b, &first, n, int8);
+        hc_mix(b, s, bf, &layer.hc_attn, &g.hc_attn, x, n, shape, fed);
         match (&layer.mixer, &g.mixer) {
             (
                 Mixer::Delta(dl),
@@ -649,10 +676,11 @@ fn run(
                 let ch = 2 * dk * n_k + vd;
                 let (qkvz, qkv, o, ba) = (At(&bf.a, 0), At(&bf.b, 0), At(&bf.c, 0), At(&bf.ba, 0));
                 let (sm, tail) = st.delta[l].as_ref().expect("DeltaNet state");
-                mm4(b, s, &[&dl.qkvz, &dl.ba], xb, &[qkvz, ba], n, int8);
+                mm4(b, s, &[&dl.qkvz, &dl.ba], xb, &[qkvz, ba], n, int8, fed);
                 b.conv_silu(qkvz, ch + vd, qkv, tail, conv, n, ch, q.conv, 1);
                 let shape = delta_shape(q, eps);
                 let z = At(&bf.a, ch);
+                let fed = fed_q(b, &dl.out, n, int8);
                 b.delta_net(
                     qkv,
                     z,
@@ -666,8 +694,9 @@ fn run(
                     n,
                     shape,
                     &bf.dn,
+                    fed.q(s),
                 );
-                mm_each(b, s, &[&dl.out], o, &[out], n, int8, Fed::No);
+                mm_each(b, s, &[&dl.out], o, &[out], n, int8, fed);
             }
             (
                 Mixer::Attn(a),
@@ -701,7 +730,7 @@ fn run(
                         outs.push(qi);
                     }
                 }
-                mm_each(b, s, &mats, xb, &outs, n, int8, Fed::No);
+                mm_each(b, s, &mats, xb, &outs, n, int8, fed);
                 // Each head's query out of its [query | gate] row.
                 let gated = Heads {
                     row: 2 * q_dim,
@@ -772,34 +801,41 @@ fn run(
                     b.attention(&s.q, kc, vc, &s.att, &st.kv.scores, &p, None, None);
                 }
                 let gate = Heads { off: hd, ..gated };
-                b.mul_sigmoid_heads(att, qg, gate, n, nh, hd);
-                mm_each(b, s, &[&a.wo], att, &[out], n, int8, Fed::No);
+                let fed = fed_q(b, &a.wo, n, int8);
+                b.mul_sigmoid_heads(att, qg, gate, n, nh, hd, fed.q(s));
+                mm_each(b, s, &[&a.wo], att, &[out], n, int8, fed);
             }
             _ => unreachable!("GPU layers built from these"),
         }
         let (inj, rank) = (At(&bf.lo, 0), layer.hc_attn.up.cols);
         b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_attn.down.rows);
-        hc_mix(b, s, bf, &layer.hc_ffn, &g.hc_ffn, x, n, shape);
-        match &layer.ffn {
-            Ffn::Moe {
-                router,
-                experts,
-                shared,
-                ungated,
-                ..
-            } => {
-                let e = (experts.as_slice(), shared.as_ref(), ungated.as_deref());
-                moe(c, b, s, out, router, e, g.expert_strides, n, int8, Fed::No);
-            }
-            Ffn::Dense(_) => unreachable!("attach takes MoE layers only"),
-        }
+        let Ffn::Moe {
+            router,
+            experts,
+            shared,
+            ungated,
+            ..
+        } = &layer.ffn
+        else {
+            unreachable!("attach takes MoE layers only")
+        };
+        // The routed experts' gate and up stacks take the merged input in int8.
+        let e0 = &experts[0];
+        let fed = match wants_q_stacked(b, &[&e0.gate, &e0.up], n, int8) {
+            true => Fed::Q,
+            false => Fed::No,
+        };
+        hc_mix(b, s, bf, &layer.hc_ffn, &g.hc_ffn, x, n, shape, fed);
+        let e = (experts.as_slice(), shared.as_ref(), ungated.as_deref());
+        moe(c, b, s, out, router, e, g.expert_strides, n, int8, fed);
         let rank = layer.hc_ffn.up.cols;
         b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_ffn.down.rows);
     }
     if rows > 0 {
         let norm = q4.out_hc.as_ref().expect("all layers offloaded");
         let last = At(&bf.x, (n - rows) * wide);
-        hc_mix(b, s, bf, &w.out_hc, norm, last, rows, shape);
+        let fed = fed_q(b, &model.output, rows, int8);
+        hc_mix(b, s, bf, &w.out_hc, norm, last, rows, shape, fed);
         mm_each(
             b,
             s,
@@ -808,7 +844,7 @@ fn run(
             &[At(&s.logits, 0)],
             rows,
             int8,
-            Fed::No,
+            fed,
         );
     }
 }

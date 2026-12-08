@@ -1013,6 +1013,60 @@ MATVEC_Q(mvq_q4_k_many, mvq_q4_k_step, 144, 4, , , 1.0f)
 MATVEC_Q(mvq_q6_k, mvq_q6_k_step, 210, 4, , , 1.0f)
 MATVEC_Q(mvq_q4_k_pair, mvq_q4_k_step8, 144, 8, MVQ_PAIR_ARGS, MVQ_PAIR_PICK, 1.0f)
 MATVEC_Q(mvq_q6_k_pair, mvq_q6_k_step, 210, 4, MVQ_PAIR_ARGS, MVQ_PAIR_PICK, 1.0f)
+// 8 bytes at an 8-byte boundary, as one read.
+struct __attribute__((aligned(8))) U64 {
+    uint v[2];
+};
+
+// Q8_0, a super-block of 8 blocks a step: lane 4j + k takes weights 8k.. of block j, in 2-byte
+// reads (Q8_0 tensors need not lie at a multiple of 4 bytes), against 8 activations in one.
+__device__ inline float mvq_q8_0_step(const uchar* r, const int* xq, const float* xd,
+                                      const float* xs, uint left, uint lane) {
+    uint j = lane / 4, k = lane % 4;
+    const uchar* b = r + j * 34;
+    U64 x = *(const U64*)(xq + 8 * j + 2 * k);
+    int s = dp4a(u32e(b + 2 + 8 * k), x.v[0], 0);
+    s = dp4a(u32e(b + 6 + 8 * k), x.v[1], s);
+    return h_bits(u16(b)) * xd[j] * (float)s;
+}
+
+// MATVEC_Q a super-block a step, which also runs on blocks of 8 warps that each take a row's
+// every 8th super-block (as MATVEC_SB does): Qwen4's Q8_0 matrices have 260 to 2048 rows, too
+// few to fill the GPU at a warp a row. Apart from MATVEC_Q, whose kernels the test would slow.
+#define MATVEC_Q_WIDE(NAME, STEP, SB_BYTES, ARGS, PICK)                                        \
+extern "C" __global__ void NAME(const uchar* w, ulong w_off, const int* xq, const float* xd,   \
+                                const float* xs, float* y, ulong y_off, uint rows, uint cols,  \
+                                uint row_bytes, const uint* ids, ulong id_stride,              \
+                                uint x_stride, uint x_div, uint y_stride, uint add ARGS) { PDL_WAIT();     \
+    __shared__ float red[8];                                                                   \
+    uint warp = threadIdx.x / 32, lane = threadIdx.x % 32;                                     \
+    bool wide = blockDim.x > ROWS_PER_BLOCK * 32;                                              \
+    uint row = wide ? blockIdx.x : blockIdx.x * ROWS_PER_BLOCK + warp;                         \
+    uint c0 = wide ? warp : 0, step = wide ? 8 : 1;                                            \
+    if (row >= rows) return;                                                                   \
+    uint e = blockIdx.y, n_sb = cols / 256;                                                    \
+    PICK                                                                                       \
+    const uchar* r = w + w_off + (ulong)ids[e] * id_stride + (ulong)row * row_bytes;           \
+    ulong xo = (ulong)(e / x_div) * x_stride;                                                  \
+    const int* q = xq + xo / 4;                                                                \
+    const float* d = xd + xo / 32;                                                             \
+    const float* s = xs + xo / 16;                                                             \
+    float acc = 0;                                                                             \
+    for (uint c = c0; c < n_sb; c += step)                                                     \
+        acc += STEP(r + c * SB_BYTES, q + 64 * c, d + 8 * c, s + 16 * c, n_sb - c, lane);      \
+    acc = warp_sum(acc);                                                                       \
+    if (wide) {                                                                                \
+        if (lane == 0) red[warp] = acc;                                                        \
+        __syncthreads();                                                                       \
+        acc = 0;                                                                               \
+        for (uint i = 0; i < 8; i++) acc += red[i];                                            \
+        if (warp) return;                                                                      \
+    }                                                                                          \
+    float* yr = y + y_off + (ulong)e * y_stride + row;                                         \
+    if (lane == 0) *yr = add ? *yr + acc : acc;                                                \
+}
+MATVEC_Q_WIDE(mvq_q8_0, mvq_q8_0_step, 272, , )
+MATVEC_Q_WIDE(mvq_q8_0_pair, mvq_q8_0_step, 272, MVQ_PAIR_ARGS, MVQ_PAIR_PICK)
 // NVFP4 matrices take their tensor scales: the pair's second matrix has its own.
 #define MVQ_SCALE_ARGS , float scale
 #define MVQ_PAIR_SCALE_ARGS MVQ_PAIR_ARGS, float scale, float scale2
@@ -4575,7 +4629,8 @@ extern "C" __global__ void matmul_f32_tiled(const uchar* w, ulong w_off, const f
 // rmsnorm, row r taking weight row r % period (Qwen4's residual streams each have their own).
 extern "C" __global__ void rmsnorm_periodic(const float* x, ulong x_off, float* out,
                                             ulong out_off, const float* w, uint n, float eps,
-                                            uint period) { PDL_WAIT();
+                                            uint period, signed char* xq, float* xd, float* xs,
+                                            uint quant) { PDL_WAIT();
     __shared__ float red[32];
     const float* xr = x + x_off + (ulong)blockIdx.x * n;
     float* o = out + out_off + (ulong)blockIdx.x * n;
@@ -4584,7 +4639,11 @@ extern "C" __global__ void rmsnorm_periodic(const float* x, ulong x_off, float* 
     for (uint i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
     s = block_sum(s, red);
     float scale = rsqrtf(s / (float)n + eps);
-    for (uint i = threadIdx.x; i < n; i += blockDim.x) o[i] = xr[i] * scale * wr[i];
+    for (uint i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xr[i] * scale * wr[i];
+        o[i] = v;
+        if (quant) quant_block(v, ((ulong)blockIdx.x * n + i) / 32, xq, xd, xs);
+    }
 }
 
 __device__ inline float sigmoidf(float v) { return 1.0f / (1.0f + expf(-v)); }
@@ -4600,18 +4659,22 @@ extern "C" __global__ void hc_spread(float* x, ulong x_off, const float* e, ulon
 // act[t][r] = silu(lo[t][r] inv) for the rank values of rows `stride` apart: the low-rank part
 // of a hyper-connection's map down (its last hc values per row are the streams' weights).
 extern "C" __global__ void hc_silu(const float* lo, ulong lo_off, float* act, ulong act_off,
-                                   uint n, uint rank, uint stride, float inv) { PDL_WAIT();
+                                   uint n, uint rank, uint stride, float inv, signed char* xq,
+                                   float* xd, float* xs, uint quant) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * rank) return;
     float v = lo[lo_off + (ulong)(i / rank) * stride + i % rank] * inv;
-    act[act_off + i] = v * sigmoidf(v);
+    v *= sigmoidf(v);
+    act[act_off + i] = v;
+    if (quant) quant_block(v, i / 32, xq, xd, xs);
 }
 
 // The streams mixed into one input: h[t][j] = inv sum_s xn[t][s][j] sigmoid(g[t][s][j]). Also
 // zeroes zero[t][j], the block's output row, which the MoE adds into.
 extern "C" __global__ void hc_merge(const float* xn, ulong xn_off, const float* g, ulong g_off,
                                     float* h, ulong h_off, float* zero, ulong z_off, uint n,
-                                    uint d, uint hc, float inv) { PDL_WAIT();
+                                    uint d, uint hc, float inv, signed char* xq, float* xd,
+                                    float* xs, uint quant) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * d) return;
     ulong base = (ulong)(i / d) * hc * d + i % d;
@@ -4619,6 +4682,7 @@ extern "C" __global__ void hc_merge(const float* xn, ulong xn_off, const float* 
     for (uint k = 0; k < hc; k++) s += xn[xn_off + base + k * d] * sigmoidf(g[g_off + base + k * d]);
     h[h_off + i] = s * inv;
     zero[z_off + i] = 0.0f;
+    if (quant) quant_block(s * inv, i / 32, xq, xd, xs);
 }
 
 // The block's output into each stream by its weight: x[t][s][j] += 2 sigmoid(lo[t][rank + s]
@@ -4909,7 +4973,8 @@ extern "C" __global__ void delta_chunks(const float* sc, float* S, float* o, ulo
 // norm and sigmoid(z), in place.
 extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulong z_off,
                                       const float* norm, uint n_v, uint dk, uint zstride,
-                                      float eps) { PDL_WAIT();
+                                      float eps, signed char* xq, float* xd, float* xs,
+                                      uint quant) { PDL_WAIT();
     __shared__ float red[32];
     uint t = blockIdx.x / n_v, h = blockIdx.x % n_v, j = threadIdx.x;
     bool on = j < dk;
@@ -4918,7 +4983,9 @@ extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulo
     float ms = block_sum(v * v, red) / (float)dk;
     if (on) {
         float zv = z[z_off + (ulong)t * zstride + h * dk + j];
-        oh[j] = v * rsqrtf(ms + eps) * norm[j] * sigmoidf(zv);
+        float r = v * rsqrtf(ms + eps) * norm[j] * sigmoidf(zv);
+        oh[j] = r;
+        if (quant) quant_block(r, ((ulong)blockIdx.x * dk + j) / 32, xq, xd, xs);
     }
 }
 
@@ -4926,11 +4993,14 @@ extern "C" __global__ void delta_norm(float* o, ulong o_off, const float* z, ulo
 // t * in_row + h * in_head + in_off (Qwen4's attention gate, interleaved with the queries).
 extern "C" __global__ void mul_sigmoid_heads(float* a, ulong a_off, const float* b, ulong b_off,
                                              uint m, uint nh, uint w, uint in_row, uint in_head,
-                                             uint in_off) { PDL_WAIT();
+                                             uint in_off, signed char* xq, float* xd, float* xs,
+                                             uint quant) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m * nh * w) return;
     uint j = i % w, r = i / w, hh = r % nh, t = r / nh;
-    a[a_off + i] *= sigmoidf(b[b_off + (ulong)t * in_row + hh * in_head + in_off + j]);
+    float v = a[a_off + i] * sigmoidf(b[b_off + (ulong)t * in_row + hh * in_head + in_off + j]);
+    a[a_off + i] = v;
+    if (quant) quant_block(v, i / 32, xq, xd, xs);
 }
 
 // The n-gram embedding's gate, a block per (token, stream) row r of d: s = key[r] . query[r]
