@@ -19,6 +19,10 @@ pub enum ChatTemplate {
     Zephyr,
     /// `User: ...\n\nAssistant: ...<｜end▁of▁sentence｜>` (DeepSeek V2).
     DeepSeek2,
+    /// `System: ...\n\nUser: ...\n\nAssistant: ...</s> User: ...` (minimal-llm's MiniGPT). Its
+    /// training text had a space before every turn after the first, which SPM adds itself
+    /// only at the start of the text, so the render writes it.
+    MiniGpt,
     /// `<｜User｜>...<｜Assistant｜>...<｜end▁of▁sentence｜>` after the system text (DeepSeek V3,
     /// R1 and V3.1, which differ in their think tags: [`ChatDefaults::think`]).
     DeepSeek3,
@@ -229,6 +233,7 @@ impl ChatTemplate {
             t if t.contains("[INST]") => Some(Self::Mistral),
             t if t.contains("<｜User｜>") => Some(Self::DeepSeek3),
             t if t.contains("<|User|>") && t.contains("<|Bot|>") => Some(Self::Spark),
+            t if t.contains("'System: '") && t.contains("'User: '") => Some(Self::MiniGpt),
             t if t.contains("'User: '") && t.contains("'Assistant:'") => Some(Self::DeepSeek2),
             _ => None,
         }
@@ -377,6 +382,35 @@ impl ChatTemplate {
                     r.text += " [/INST]";
                 }
             }
+            Self::MiniGpt => {
+                for m in messages {
+                    if r.text.ends_with("</s>") {
+                        r.text += " ";
+                    }
+                    match m.role.as_str() {
+                        "system" | "developer" => {
+                            r.text += "System: ";
+                            r.push_untrusted(m.content.trim());
+                            r.text += "\n\n";
+                        }
+                        "user" => {
+                            r.text += "User: ";
+                            r.push_untrusted(m.content.trim());
+                            r.text += "\n\n";
+                        }
+                        "assistant" => {
+                            r.text += "Assistant: ";
+                            r.push_untrusted(m.content.trim());
+                            r.text += "</s>";
+                        }
+                        _ => {}
+                    }
+                }
+                if r.text.ends_with("</s>") {
+                    r.text += " ";
+                }
+                r.text += "Assistant:";
+            }
             Self::DeepSeek2 => {
                 for m in messages {
                     match m.role.as_str() {
@@ -499,6 +533,27 @@ mod tests {
 
     fn plain(t: ChatTemplate, msgs: &[Message]) -> Rendered {
         t.render(msgs, &ChatDefaults::default(), "")
+    }
+
+    /// The text minimal-llm's SFT trained on: a space before each turn after a reply, since its
+    /// segments were encoded one by one with SPM's space prefix (the same token ids, checked
+    /// against its encoder).
+    #[test]
+    fn minigpt_matches_its_training_text() {
+        let jinja =
+            "{{ 'System: ' + m }}{{ 'User: ' + message['content'] + '\\n\\n' }}{{ 'Assistant:' }}";
+        let t = ChatTemplate::detect(jinja).expect("detected");
+        assert_eq!(t, ChatTemplate::MiniGpt);
+        let msgs = [
+            Message::new("system", " Be brief. "),
+            Message::new("user", "Hi"),
+            Message::new("assistant", "Hello!"),
+            Message::new("user", "Bye"),
+        ];
+        assert_eq!(
+            plain(t, &msgs).text,
+            "System: Be brief.\n\nUser: Hi\n\nAssistant: Hello!</s> User: Bye\n\nAssistant:"
+        );
     }
 
     /// Expected texts from the models' own templates (tokenizer_config.json) through jinja2,

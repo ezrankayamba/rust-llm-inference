@@ -50,7 +50,9 @@ Workspace crates (dependencies flow downward only):
   Deepseek2 with `Mla`, `Yarn`, `Gating` and expert groups; Spark2_5 with `Swa`: sliding-window
   layers with their own rotation, a fused QKV read as three row ranges, a sigmoid gate per head
   on the attention output, GeGLU; Qwen4 with `Qwen4`: four residual streams mixed per block,
-  gated DeltaNet layers, attention over the key blocks an indexer picks, an n-gram embedding),
+  gated DeltaNet layers, attention over the key blocks an indexer picks, an n-gram embedding;
+  MiniGpt: Llama with QK-norm and value residual, layer l > 0 attending with λ0·v + λ1·v0 from
+  `attn_v_mix`, CPU only),
   `model.rs` (decoder forward, KV `Session`, MoE routing, the `Accelerator` trait), `tokenizer.rs`
   (SPM and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
   sequences, `split_seq`, V3's over Unicode classes generated into `unicode_classes.rs` by

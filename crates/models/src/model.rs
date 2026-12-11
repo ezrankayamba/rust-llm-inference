@@ -217,6 +217,8 @@ pub(crate) struct Layer {
     pub(crate) k_norm: Option<Vec<f32>>,
     /// One row per head: each head's attention output times the sigmoid of its row · x (Spark).
     pub(crate) gate: Option<Weight>,
+    /// (λ0, λ1) of value residual (MiniGPT): this layer's values become λ0·v + λ1·v0.
+    pub(crate) v_mix: Option<[f32; 2]>,
     pub(crate) ffn_norm: Vec<f32>,
     pub(crate) ffn: Ffn,
     pub(crate) mla: Option<MlaLayer>,
@@ -665,6 +667,14 @@ impl Model {
                 q_norm: opt_vector(g, &p("attn_q_norm.weight"), cfg.head_dim)?,
                 k_norm: opt_vector(g, &p("attn_k_norm.weight"), cfg.head_dim)?,
                 gate,
+                v_mix: match opt_vector(g, &p("attn_v_mix"), 2)? {
+                    // The first layer's values are v0 itself.
+                    Some(_) if i == 0 => {
+                        return Err(Error::Format("blk.0.attn_v_mix: layer 0 has no mix".into()));
+                    }
+                    Some(m) => Some([m[0], m[1]]),
+                    None => None,
+                },
                 ffn_norm: vector(g, &p("ffn_norm.weight"), n_embd)?,
                 ffn,
                 mla,
@@ -998,6 +1008,13 @@ impl Model {
             freq_factors: self.rope_freqs.as_deref(),
         };
         let mut gates = Vec::new();
+        // Value residual: the first layer's values of these rows, which later layers mix in.
+        let value_residual = self.layers.iter().any(|l| l.v_mix.is_some());
+        assert!(
+            !value_residual || first == 0,
+            "value residual needs every layer on the CPU"
+        );
+        let mut v0 = Vec::new();
         let mut xb = vec![0.0; n * n_embd];
         let mut q = vec![0.0; n * q_dim];
         let mut k = vec![0.0; n * kv_dim];
@@ -1065,6 +1082,12 @@ impl Model {
                 if let Some(b) = b {
                     t.chunks_exact_mut(dim).for_each(|r| ops::add_assign(r, b));
                 }
+            }
+            if value_residual && l == 0 {
+                v0.clone_from(&v);
+            }
+            if let Some([a, b]) = layer.v_mix {
+                v.iter_mut().zip(&v0).for_each(|(x, y)| *x = a * *x + b * y);
             }
             for (t, norm) in [(&mut *q, &layer.q_norm), (&mut k[..], &layer.k_norm)] {
                 if let Some(w) = norm {

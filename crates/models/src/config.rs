@@ -20,6 +20,10 @@ pub enum Arch {
     /// gated DeltaNet layers between attention layers that read the key blocks an indexer
     /// picks, an n-gram embedding added at some layers, and MoE (`Config::qwen4`).
     Qwen4,
+    /// minimal-llm's MiniGPT (GGUF `minigpt`): Llama with per-head QK-norm and value
+    /// residual, where each layer after the first attends with λ0·v + λ1·v0, v0 being the
+    /// first layer's values of the same token and (λ0, λ1) the layer's `attn_v_mix`.
+    MiniGpt,
 }
 
 impl Arch {
@@ -33,14 +37,15 @@ impl Arch {
             "deepseek2" => Arch::Deepseek2,
             "spark2_5" => Arch::Spark2_5,
             "qwen4exp" => Arch::Qwen4,
+            "minigpt" => Arch::MiniGpt,
             other => return Err(Error::Format(format!("unsupported architecture {other:?}"))),
         })
     }
 
     /// Qwen checkpoints keep HF's rotate-half layout; llama GGUFs are permuted to adjacent pairs,
-    /// and DeepSeek's rotated dims are adjacent pairs in the checkpoint itself.
+    /// and DeepSeek's and MiniGPT's rotated dims are adjacent pairs in the checkpoint itself.
     pub fn neox_rope(self) -> bool {
-        !matches!(self, Arch::Llama | Arch::Deepseek2)
+        !matches!(self, Arch::Llama | Arch::Deepseek2 | Arch::MiniGpt)
     }
 }
 
