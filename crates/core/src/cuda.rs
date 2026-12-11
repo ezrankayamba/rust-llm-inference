@@ -4778,7 +4778,9 @@ mod tests {
     /// rounding separates them. Steps of 8 units of 256 columns and row tiles are left partly
     /// filled. Needs an NVIDIA GPU.
     /// Q8_0's int8 matvecs, in blocks of 8 warps a row (37 rows) and of 4 rows a block (1100),
-    /// over activations that every block scales by 1, so that the CPU's int8 path is exact.
+    /// over activations that every block scales by 1, so that only float rounding separates
+    /// them from the CPU's f32 product. Its block terms run to over 1000 and cancel to results
+    /// near 0, so the tolerance is relative to the sum of |weight x activation|, not the result.
     #[test]
     fn q8_0_int8_matvecs_match_the_cpu() {
         let ty = GgmlType::Q8_0;
@@ -4801,16 +4803,26 @@ mod tests {
                     _ => (next() % 255) as f32 - 127.0,
                 })
                 .collect();
-            let want: Vec<Vec<f32>> = (0..2)
+            let (want, mag): (Vec<Vec<f32>>, Vec<Vec<f32>>) = (0..2)
                 .map(|m| {
-                    let q = crate::QMatrix::new(ty, rows, cols, &w[m * len..(m + 1) * len]);
+                    let wm = &w[m * len..(m + 1) * len];
+                    let q = crate::QMatrix::new(ty, rows, cols, wm);
                     let mut y = vec![0f32; n * rows];
                     for (xt, yt) in x.chunks_exact(cols).zip(y.chunks_exact_mut(rows)) {
                         q.matvec_with(xt, yt, true);
                     }
-                    y
+                    let mut wd = vec![0f32; rows * cols];
+                    crate::quant::dequantize_row(ty, wm, &mut wd);
+                    let mag = x
+                        .chunks_exact(cols)
+                        .flat_map(|xt| {
+                            wd.chunks_exact(cols)
+                                .map(move |wr| wr.iter().zip(xt).map(|(a, b)| (a * b).abs()).sum())
+                        })
+                        .collect();
+                    (y, mag)
                 })
-                .collect();
+                .unzip();
             let (xb, xq) = (gpu.upload(&x), gpu.alloc_q(n * cols));
             let (one, many, pair) = (gpu.alloc(rows), gpu.alloc(n * rows), gpu.alloc(2 * rows));
             let mut b = gpu.batch();
@@ -4827,20 +4839,35 @@ mod tests {
                 gpu.read(buf, &mut v);
                 v
             };
-            let check = |what: &str, got: &[f32], want: &[f32], k: f32| {
-                for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            // f32 sums in two orders differ by ~4e-8 of the magnitude (2026-12-11, RTX 5090); a
+            // unit miscounted in an int8 sum moves a result by 2^-6 or more, about 6 times the
+            // tolerance at these rows' magnitudes (around 12500).
+            let check = |what: &str, got: &[f32], want: &[f32], mag: &[f32], k: f32| {
+                for (i, ((g, w), m)) in got.iter().zip(want).zip(mag).enumerate() {
                     let w = k * w;
                     assert!(
-                        (g - w).abs() <= 1e-4 * (1.0 + w.abs()),
+                        (g - w).abs() <= 2e-7 * k * m,
                         "{rows}x{cols} {what} [{i}]: {g} vs {w}"
                     );
                 }
             };
-            check("one token", &read(&one, rows), &want[0][..rows], 1.0);
-            check("3 tokens, added", &read(&many, n * rows), &want[0], 2.0);
+            check(
+                "one token",
+                &read(&one, rows),
+                &want[0][..rows],
+                &mag[0],
+                1.0,
+            );
+            check(
+                "3 tokens, added",
+                &read(&many, n * rows),
+                &want[0],
+                &mag[0],
+                2.0,
+            );
             let p = read(&pair, 2 * rows);
-            check("pair, first", &p[..rows], &want[0][..rows], 1.0);
-            check("pair, second", &p[rows..], &want[1][..rows], 1.0);
+            check("pair, first", &p[..rows], &want[0][..rows], &mag[0], 1.0);
+            check("pair, second", &p[rows..], &want[1][..rows], &mag[1], 1.0);
         }
     }
 
