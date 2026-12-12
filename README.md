@@ -80,6 +80,7 @@ container shows unhealthy during a longer download (`docker logs rli` says when 
 | `RLI_EXTRA_ARGS` | switches such as `--repack` | none |
 | `RLI_PORT` | `--port` | 8080 |
 | `RLI_API_KEY` | (environment only) | none |
+| `RLI_GOOGLE_CLIENT_ID` | (environment only; build with `--features google-auth`) | none |
 
 Arguments after the image name go to `rli-server` as they are. The container runs as uid 10001,
 which must be able to read the model (and write its folder to download it), and reports healthy once `/healthz` answers. The weights
@@ -87,6 +88,12 @@ are memory-mapped, so give it RAM for the model file plus about 1 GB. With `RLI_
 `/v1/*` requires `Authorization: Bearer <key>` (the chat page takes it in its settings), while `/`,
 `/healthz` and `/livez` stay open. Without it the API has no authentication: keep the port on a
 trusted network or behind a reverse proxy.
+
+With `RLI_GOOGLE_CLIENT_ID` set to an OAuth web client ID (its authorized JavaScript origin is the
+server's URL), anyone who signs in with Google may use `/v1/*`: the chat page shows the button, and
+the server checks each ID token's signature against Google's keys, its audience, issuer, expiry and
+verified email. The API key, if set, keeps working alongside it. The image doesn't build this in;
+use `cargo build --release -p rli-server --no-default-features --features google-auth`.
 
 Build it yourself with `docker build -t rli-server .`, or for both architectures with
 `docker buildx build --platform linux/amd64,linux/arm64 -t <name> --push .`.

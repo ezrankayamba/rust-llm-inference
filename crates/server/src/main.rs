@@ -1,10 +1,12 @@
 //! `rli-server`: OpenAI-compatible HTTP API over one loaded model.
 
 mod api;
+#[cfg(feature = "google-auth")]
+mod google;
 mod http;
 mod tool_stream;
 
-use api::App;
+use api::{App, Auth, IdTokenCheck};
 use rli_models::Engine;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -35,7 +37,9 @@ Endpoints: GET / (chat page), GET /healthz, GET /livez, GET /v1/models,
 POST /v1/chat/completions, POST /v1/completions
 
 With RLI_API_KEY set in the environment, /v1/* requires `Authorization: Bearer <key>`; the chat
-page asks for the key in its settings.
+page asks for the key in its settings. With RLI_GOOGLE_CLIENT_ID (an OAuth client ID; needs a
+build with --features google-auth), it also accepts Google ID tokens issued to that client, and the
+page shows a Sign in with Google button. Either credential then works.
 ";
 
 /// For the whole request, not each read: a client sending a byte every few seconds would
@@ -167,6 +171,18 @@ fn serve(app: &App, mut stream: TcpStream) {
     }
 }
 
+#[cfg(feature = "google-auth")]
+fn google_check(client_id: String) -> Result<(String, IdTokenCheck), String> {
+    let g = google::GoogleAuth::new(client_id);
+    let id = g.client_id().to_owned();
+    Ok((id, Box::new(move |t| g.verify(t).is_ok())))
+}
+
+#[cfg(not(feature = "google-auth"))]
+fn google_check(_: String) -> Result<(String, IdTokenCheck), String> {
+    Err("RLI_GOOGLE_CLIENT_ID needs rli-server built with --features google-auth".into())
+}
+
 fn run(a: Args) -> Result<(), String> {
     let mut engine = Engine::load(&a.model).map_err(|e| format!("{}: {e}", a.model))?;
     if let Some(w) = rli_models::backend::attach_default(&mut engine.model, a.gpu_layers)
@@ -201,18 +217,23 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("--draft: {e}"))?;
     }
     let session = engine.new_session(a.ctx);
+    let env = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
     // From the environment, not a flag, so the key isn't in the process list.
-    let api_key = std::env::var("RLI_API_KEY").ok().filter(|k| !k.is_empty());
-    let auth = if api_key.is_some() {
-        ", API key required"
-    } else {
-        ""
+    let auth = Auth {
+        api_key: env("RLI_API_KEY"),
+        google: env("RLI_GOOGLE_CLIENT_ID").map(google_check).transpose()?,
+    };
+    let auth_note = match (&auth.api_key, &auth.google) {
+        (None, None) => "",
+        (Some(_), None) => ", API key required",
+        (None, Some(_)) => ", Google sign-in required",
+        (Some(_), Some(_)) => ", Google sign-in or API key required",
     };
     let app = Arc::new(App {
         max_ctx: session.max_ctx,
         session: Mutex::new(session),
         engine,
-        api_key,
+        auth,
     });
     let listener = TcpListener::bind((a.host.as_str(), a.port))
         .map_err(|e| format!("bind {}:{}: {e}", a.host, a.port))?;
@@ -223,7 +244,7 @@ fn run(a: Args) -> Result<(), String> {
         .accelerator()
         .map_or("cpu".into(), |(n, l)| format!("{n}, {l} layers"));
     eprintln!(
-        "serving {} [{backend}{draft_name}] on http://{addr}{auth}",
+        "serving {} [{backend}{draft_name}] on http://{addr}{auth_note}",
         app.engine.model_name
     );
     let open = Arc::new(AtomicUsize::new(0));

@@ -20,8 +20,31 @@ pub struct App {
     pub session: Mutex<Session>,
     /// The session's context size, so requests can be validated while another one generates.
     pub max_ctx: usize,
-    /// When set, `/v1/*` requires `Authorization: Bearer <key>`; the page and health checks stay open.
+    pub auth: Auth,
+}
+
+/// What `/v1/*` accepts as `Authorization: Bearer <credential>`; with nothing set the API is open.
+/// The page, `/auth/config` and the health checks are always open.
+#[derive(Default)]
+pub struct Auth {
     pub api_key: Option<String>,
+    /// An OAuth client ID, and the check for a Google ID token issued to it.
+    pub google: Option<(String, IdTokenCheck)>,
+}
+
+pub type IdTokenCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl Auth {
+    fn allows(&self, header: Option<&str>) -> bool {
+        if self.api_key.is_none() && self.google.is_none() {
+            return true;
+        }
+        let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
+            return false;
+        };
+        self.api_key.as_deref().is_some_and(|k| same(k, token))
+            || self.google.as_ref().is_some_and(|(_, ok)| ok(token))
+    }
 }
 
 impl App {
@@ -344,15 +367,24 @@ pub fn handle(
     gone: impl Fn() -> bool,
 ) -> std::io::Result<()> {
     let json_ct = "application/json";
-    if req.path.starts_with("/v1/")
-        && !authorized(app.api_key.as_deref(), req.authorization.as_deref())
-    {
-        return http::respond(w, 401, json_ct, &error_body("missing or invalid API key"));
+    if req.path.starts_with("/v1/") && !app.auth.allows(req.authorization.as_deref()) {
+        let msg = if app.auth.google.is_some() {
+            "sign in with Google, or send a valid API key"
+        } else {
+            "missing or invalid API key"
+        };
+        return http::respond(w, 401, json_ct, &error_body(msg));
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => http::respond(w, 200, "text/html; charset=utf-8", CHAT_PAGE.as_bytes()),
         // Cloud Run's front end keeps /healthz to itself, so outside callers check /livez.
         ("GET", "/healthz" | "/livez") => http::respond(w, 200, "text/plain", b"ok"),
+        // What the page needs to offer sign-in; the client ID is public by design.
+        ("GET", "/auth/config") => {
+            let id = app.auth.google.as_ref().map(|(id, _)| id);
+            let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some()});
+            http::respond(w, 200, json_ct, body.to_string().as_bytes())
+        }
         ("GET", "/v1/models") => {
             let body = json!({"object": "list", "data": [{
                 "id": app.engine.model_name, "object": "model", "created": 0, "owned_by": "rli"
@@ -363,7 +395,13 @@ pub fn handle(
         ("POST", "/v1/completions") => complete(app, &req.body, false, w, gone),
         (
             _,
-            "/" | "/healthz" | "/livez" | "/v1/models" | "/v1/chat/completions" | "/v1/completions",
+            "/"
+            | "/healthz"
+            | "/livez"
+            | "/auth/config"
+            | "/v1/models"
+            | "/v1/chat/completions"
+            | "/v1/completions",
         ) => http::respond(w, 405, json_ct, &error_body("method not allowed")),
         _ => http::respond(w, 404, json_ct, &error_body("not found")),
     }
@@ -371,9 +409,7 @@ pub fn handle(
 
 /// Compares every byte whatever the first mismatch, so response time doesn't reveal how much of a
 /// guessed key was right.
-fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
-    let Some(key) = key else { return true };
-    let given = header.and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
+fn same(key: &str, given: &str) -> bool {
     given.len() == key.len()
         && given
             .bytes()
@@ -785,7 +821,7 @@ mod tests {
             max_ctx: session.max_ctx,
             session: Mutex::new(session),
             engine,
-            api_key: None,
+            auth: Auth::default(),
         }
     }
 
@@ -808,7 +844,10 @@ mod tests {
     #[test]
     fn api_key_guards_only_the_api() {
         let app = App {
-            api_key: Some("k1".into()),
+            auth: Auth {
+                api_key: Some("k1".into()),
+                ..Auth::default()
+            },
             ..app()
         };
         assert_eq!(status(&app, "GET", "/v1/models", None), "401");
@@ -816,7 +855,7 @@ mod tests {
         assert_eq!(status(&app, "GET", "/v1/models", Some("k1")), "401");
         assert_eq!(status(&app, "POST", "/v1/chat/completions", None), "401");
         assert_eq!(status(&app, "GET", "/v1/models", Some("Bearer k1")), "200");
-        for path in ["/", "/healthz", "/livez"] {
+        for path in ["/", "/healthz", "/livez", "/auth/config"] {
             assert_eq!(status(&app, "GET", path, None), "200", "{path}");
         }
     }
@@ -824,6 +863,49 @@ mod tests {
     #[test]
     fn no_api_key_leaves_the_api_open() {
         assert_eq!(status(&app(), "GET", "/v1/models", None), "200");
+    }
+
+    #[test]
+    fn google_tokens_and_the_api_key_both_work() {
+        let app = App {
+            auth: Auth {
+                api_key: Some("k1".into()),
+                google: Some(("cid".into(), Box::new(|t| t == "good-token"))),
+            },
+            ..app()
+        };
+        assert_eq!(
+            status(&app, "GET", "/v1/models", Some("Bearer good-token")),
+            "200"
+        );
+        assert_eq!(status(&app, "GET", "/v1/models", Some("Bearer k1")), "200");
+        assert_eq!(
+            status(&app, "GET", "/v1/models", Some("Bearer bad-token")),
+            "401"
+        );
+        assert_eq!(status(&app, "GET", "/v1/models", None), "401");
+    }
+
+    #[test]
+    fn auth_config_names_the_client_id() {
+        let app = App {
+            auth: Auth {
+                api_key: None,
+                google: Some(("cid".into(), Box::new(|_| false))),
+            },
+            ..app()
+        };
+        let req = Request {
+            method: "GET".into(),
+            path: "/auth/config".into(),
+            authorization: None,
+            body: Vec::new(),
+        };
+        let mut out = Vec::new();
+        handle(&app, req, &mut out, || false).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({"google_client_id": "cid", "api_key": false}));
     }
 
     fn post(body: Value) -> Request {

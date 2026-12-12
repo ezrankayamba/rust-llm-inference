@@ -40,6 +40,8 @@
 
   /* Header */
   header { border-bottom: 1px solid var(--line); padding: 8px 16px; }
+  #signin { display: flex; align-items: center; }
+  #signin[hidden] { display: none; }
   .bar { display: flex; align-items: center; gap: 6px; max-width: var(--column); margin: 0 auto; }
   h1 { font-size: 15px; font-weight: 600; margin: 0; white-space: nowrap; }
   #model { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; margin-left: 6px;
@@ -159,6 +161,7 @@
   <div class="bar">
     <h1>rli chat</h1>
     <span id="model">connecting…</span>
+    <div id="signin" hidden></div>
     <button id="raw" class="tool" type="button" aria-pressed="false" aria-label="Show raw output" title="Show raw output"><svg class="icon" aria-hidden="true"><use href="#i-raw"/></svg></button>
     <button id="open-settings" class="tool" type="button" aria-label="Settings" title="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
     <button id="new" class="tool" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
@@ -642,6 +645,7 @@ async function generate() {
       signal: abort.signal,
     });
     if (!response.ok) {
+      if (response.status === 401) signInAgain();
       const v = await response.json().catch(() => null);
       throw new Error(v?.error?.message ?? `The server answered ${response.status}.`);
     }
@@ -807,28 +811,71 @@ $("reset").addEventListener("click", () => {
   saveSettings();
 });
 
+// Credentials: a Google ID token when the server offers sign-in (kept in memory only; Google
+// issues a fresh one when it expires), otherwise the API key from Settings.
+let idToken = null;
+let googleSignIn = false;
+
 function authHeaders() {
-  const key = $("api-key").value.trim();
-  return key ? { Authorization: `Bearer ${key}` } : {};
+  const token = idToken ?? $("api-key").value.trim();
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 function loadModelName() {
   fetch("v1/models", { headers: authHeaders() })
     .then((r) => {
-      if (r.status === 401) throw new Error("API key needed: see Settings");
+      if (r.status === 401) throw new Error(googleSignIn ? "Sign in to start" : "API key needed: see Settings");
       return r.json();
     })
     .then((v) => {
       $("model").textContent = v.data[0].id;
       $("model").title = v.data[0].id;
     })
-    .catch((e) => { $("model").textContent = e.message.startsWith("API key") ? e.message : "model unknown"; });
+    .catch((e) => {
+      const known = e.message.startsWith("API key") || e.message.startsWith("Sign in");
+      $("model").textContent = known ? e.message : "model unknown";
+    });
+}
+
+function setUpGoogle(clientId) {
+  googleSignIn = true;
+  const script = document.createElement("script");
+  script.src = "https://accounts.google.com/gsi/client";
+  script.async = true;
+  script.onload = () => {
+    google.accounts.id.initialize({
+      client_id: clientId,
+      auto_select: true,
+      callback: (r) => {
+        idToken = r.credential;
+        $("signin").hidden = true;
+        loadModelName();
+      },
+    });
+    google.accounts.id.renderButton($("signin"), { type: "standard", size: "medium", text: "signin_with" });
+    $("signin").hidden = false;
+    google.accounts.id.prompt();
+  };
+  document.head.append(script);
+}
+
+// A 401 with a token means it expired or was refused: show the button and ask Google again.
+function signInAgain() {
+  if (!googleSignIn) return;
+  idToken = null;
+  $("signin").hidden = false;
+  window.google?.accounts.id.prompt();
 }
 
 $("api-key").addEventListener("change", loadModelName);
 
 loadSettings();
-loadModelName();
+fetch("auth/config")
+  .then((r) => r.json())
+  .then((c) => { if (c.google_client_id) setUpGoogle(c.google_client_id); })
+  // Unreachable config only means no sign-in button; the API key path still works.
+  .catch(() => {})
+  .finally(loadModelName);
 renderSession();
 input.focus();
 </script>
