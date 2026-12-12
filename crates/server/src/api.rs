@@ -20,6 +20,8 @@ pub struct App {
     pub session: Mutex<Session>,
     /// The session's context size, so requests can be validated while another one generates.
     pub max_ctx: usize,
+    /// When set, `/v1/*` requires `Authorization: Bearer <key>`; the page and health checks stay open.
+    pub api_key: Option<String>,
 }
 
 impl App {
@@ -342,9 +344,15 @@ pub fn handle(
     gone: impl Fn() -> bool,
 ) -> std::io::Result<()> {
     let json_ct = "application/json";
+    if req.path.starts_with("/v1/")
+        && !authorized(app.api_key.as_deref(), req.authorization.as_deref())
+    {
+        return http::respond(w, 401, json_ct, &error_body("missing or invalid API key"));
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => http::respond(w, 200, "text/html; charset=utf-8", CHAT_PAGE.as_bytes()),
-        ("GET", "/healthz") => http::respond(w, 200, "text/plain", b"ok"),
+        // Cloud Run's front end keeps /healthz to itself, so outside callers check /livez.
+        ("GET", "/healthz" | "/livez") => http::respond(w, 200, "text/plain", b"ok"),
         ("GET", "/v1/models") => {
             let body = json!({"object": "list", "data": [{
                 "id": app.engine.model_name, "object": "model", "created": 0, "owned_by": "rli"
@@ -353,11 +361,25 @@ pub fn handle(
         }
         ("POST", "/v1/chat/completions") => complete(app, &req.body, true, w, gone),
         ("POST", "/v1/completions") => complete(app, &req.body, false, w, gone),
-        (_, "/" | "/healthz" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
-            http::respond(w, 405, json_ct, &error_body("method not allowed"))
-        }
+        (
+            _,
+            "/" | "/healthz" | "/livez" | "/v1/models" | "/v1/chat/completions" | "/v1/completions",
+        ) => http::respond(w, 405, json_ct, &error_body("method not allowed")),
         _ => http::respond(w, 404, json_ct, &error_body("not found")),
     }
+}
+
+/// Compares every byte whatever the first mismatch, so response time doesn't reveal how much of a
+/// guessed key was right.
+fn authorized(key: Option<&str>, header: Option<&str>) -> bool {
+    let Some(key) = key else { return true };
+    let given = header.and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
+    given.len() == key.len()
+        && given
+            .bytes()
+            .zip(key.bytes())
+            .fold(0, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 fn complete(
@@ -763,13 +785,52 @@ mod tests {
             max_ctx: session.max_ctx,
             session: Mutex::new(session),
             engine,
+            api_key: None,
         }
+    }
+
+    fn status(app: &App, method: &str, path: &str, authorization: Option<&str>) -> String {
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            authorization: authorization.map(Into::into),
+            body: Vec::new(),
+        };
+        let mut out = Vec::new();
+        handle(app, req, &mut out, || false).unwrap();
+        String::from_utf8_lossy(&out)
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn api_key_guards_only_the_api() {
+        let app = App {
+            api_key: Some("k1".into()),
+            ..app()
+        };
+        assert_eq!(status(&app, "GET", "/v1/models", None), "401");
+        assert_eq!(status(&app, "GET", "/v1/models", Some("Bearer k2")), "401");
+        assert_eq!(status(&app, "GET", "/v1/models", Some("k1")), "401");
+        assert_eq!(status(&app, "POST", "/v1/chat/completions", None), "401");
+        assert_eq!(status(&app, "GET", "/v1/models", Some("Bearer k1")), "200");
+        for path in ["/", "/healthz", "/livez"] {
+            assert_eq!(status(&app, "GET", path, None), "200", "{path}");
+        }
+    }
+
+    #[test]
+    fn no_api_key_leaves_the_api_open() {
+        assert_eq!(status(&app(), "GET", "/v1/models", None), "200");
     }
 
     fn post(body: Value) -> Request {
         Request {
             method: "POST".into(),
             path: "/v1/completions".into(),
+            authorization: None,
             body: body.to_string().into_bytes(),
         }
     }

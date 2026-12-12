@@ -11,6 +11,8 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub struct Request {
     pub method: String,
     pub path: String,
+    /// The `Authorization` header's value, when the request sent one.
+    pub authorization: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -54,6 +56,7 @@ pub fn read_request(stream: impl Read) -> Result<Request, ParseError> {
 
     let mut content_length = 0usize;
     let mut encoded = false;
+    let mut authorization = None;
     loop {
         if next_line(&mut r, &mut line)? == 0 {
             return Err(ParseError::Malformed("headers not terminated"));
@@ -73,6 +76,8 @@ pub fn read_request(stream: impl Read) -> Result<Request, ParseError> {
                 .map_err(|_| ParseError::Malformed("bad Content-Length"))?;
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             encoded = true;
+        } else if k.eq_ignore_ascii_case("authorization") {
+            authorization = Some(v.trim().to_owned());
         }
     }
     if encoded {
@@ -86,7 +91,12 @@ pub fn read_request(stream: impl Read) -> Result<Request, ParseError> {
     let mut body = vec![0; content_length];
     r.read_exact(&mut body)
         .map_err(|_| ParseError::Malformed("body shorter than Content-Length"))?;
-    Ok(Request { method, path, body })
+    Ok(Request {
+        method,
+        path,
+        authorization,
+        body,
+    })
 }
 
 /// Whether the client has closed the connection (or half-closed it, which looks the same).
@@ -109,6 +119,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -153,6 +164,14 @@ mod tests {
             (r.method.as_str(), r.path.as_str(), r.body.as_slice()),
             ("POST", "/v1/chat/completions", &b"abcd"[..])
         );
+        assert_eq!(r.authorization, None);
+    }
+
+    #[test]
+    fn keeps_the_authorization_header() {
+        let raw = b"GET /v1/models HTTP/1.1\r\nauthorization:  Bearer k1 \r\n\r\n";
+        let r = read_request(&raw[..]).unwrap();
+        assert_eq!(r.authorization.as_deref(), Some("Bearer k1"));
     }
 
     #[test]

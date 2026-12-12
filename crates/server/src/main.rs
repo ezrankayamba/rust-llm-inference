@@ -31,8 +31,11 @@ it guesses --draft-tokens tokens a pass, which the model checks in one pass. Rep
 model's own (at temperature 0 the same text, above it the same distribution); only their speed
 changes.
 
-Endpoints: GET / (chat page), GET /healthz, GET /v1/models, POST /v1/chat/completions,
-POST /v1/completions
+Endpoints: GET / (chat page), GET /healthz, GET /livez, GET /v1/models,
+POST /v1/chat/completions, POST /v1/completions
+
+With RLI_API_KEY set in the environment, /v1/* requires `Authorization: Bearer <key>`; the chat
+page asks for the key in its settings.
 ";
 
 /// For the whole request, not each read: a client sending a byte every few seconds would
@@ -198,10 +201,18 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("--draft: {e}"))?;
     }
     let session = engine.new_session(a.ctx);
+    // From the environment, not a flag, so the key isn't in the process list.
+    let api_key = std::env::var("RLI_API_KEY").ok().filter(|k| !k.is_empty());
+    let auth = if api_key.is_some() {
+        ", API key required"
+    } else {
+        ""
+    };
     let app = Arc::new(App {
         max_ctx: session.max_ctx,
         session: Mutex::new(session),
         engine,
+        api_key,
     });
     let listener = TcpListener::bind((a.host.as_str(), a.port))
         .map_err(|e| format!("bind {}:{}: {e}", a.host, a.port))?;
@@ -212,7 +223,7 @@ fn run(a: Args) -> Result<(), String> {
         .accelerator()
         .map_or("cpu".into(), |(n, l)| format!("{n}, {l} layers"));
     eprintln!(
-        "serving {} [{backend}{draft_name}] on http://{addr}",
+        "serving {} [{backend}{draft_name}] on http://{addr}{auth}",
         app.engine.model_name
     );
     let open = Arc::new(AtomicUsize::new(0));

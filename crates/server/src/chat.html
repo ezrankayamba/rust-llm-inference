@@ -217,6 +217,10 @@
       <textarea id="stop" rows="2"></textarea>
       <small>One per line. The reply ends before the first match.</small>
     </label>
+    <label>API key
+      <input id="api-key" type="password" autocomplete="off">
+      <small>Only for a server started with RLI_API_KEY. Kept in this browser.</small>
+    </label>
     <button id="reset" type="button">Restore defaults</button>
   </form>
 </dialog>
@@ -259,7 +263,7 @@ function toolButton(name, label, onClick) {
 }
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
-const DEFAULTS = { system: "", temperature: "0.7", "max-tokens": "2048", seed: "", stop: "" };
+const DEFAULTS = { system: "", temperature: "0.7", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
 const STORE_KEY = "rli-chat-settings";
 let rawOutput = false;
 
@@ -633,6 +637,7 @@ async function generate() {
     // Relative, so the page also works behind a proxy that serves it under a prefix.
     const response = await fetch("v1/chat/completions", {
       method: "POST",
+      headers: authHeaders(),
       body: JSON.stringify(requestBody()),
       signal: abort.signal,
     });
@@ -802,15 +807,28 @@ $("reset").addEventListener("click", () => {
   saveSettings();
 });
 
-fetch("v1/models")
-  .then((r) => r.json())
-  .then((v) => {
-    $("model").textContent = v.data[0].id;
-    $("model").title = v.data[0].id;
-  })
-  .catch(() => { $("model").textContent = "model unknown"; });
+function authHeaders() {
+  const key = $("api-key").value.trim();
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+function loadModelName() {
+  fetch("v1/models", { headers: authHeaders() })
+    .then((r) => {
+      if (r.status === 401) throw new Error("API key needed: see Settings");
+      return r.json();
+    })
+    .then((v) => {
+      $("model").textContent = v.data[0].id;
+      $("model").title = v.data[0].id;
+    })
+    .catch((e) => { $("model").textContent = e.message.startsWith("API key") ? e.message : "model unknown"; });
+}
+
+$("api-key").addEventListener("change", loadModelName);
 
 loadSettings();
+loadModelName();
 renderSession();
 input.focus();
 </script>
