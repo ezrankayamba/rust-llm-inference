@@ -40,8 +40,11 @@
 
   /* Header */
   header { border-bottom: 1px solid var(--line); padding: 8px 16px; }
-  #signin { display: flex; align-items: center; }
-  #signin[hidden] { display: none; }
+  #signin-card { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 760px;
+    margin: 0 auto 10px; padding: 18px 16px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--surface); text-align: center; }
+  #signin-card[hidden] { display: none; }
+  #signin-card p { margin: 0; }
   .bar { display: flex; align-items: center; gap: 6px; max-width: var(--column); margin: 0 auto; }
   h1 { font-size: 15px; font-weight: 600; margin: 0; white-space: nowrap; }
   #model { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; margin-left: 6px;
@@ -161,7 +164,6 @@
   <div class="bar">
     <h1>rli chat</h1>
     <span id="model">connecting…</span>
-    <div id="signin" hidden></div>
     <button id="raw" class="tool" type="button" aria-pressed="false" aria-label="Show raw output" title="Show raw output"><svg class="icon" aria-hidden="true"><use href="#i-raw"/></svg></button>
     <button id="open-settings" class="tool" type="button" aria-label="Settings" title="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
     <button id="new" class="tool" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
@@ -188,6 +190,10 @@
 </main>
 
 <div id="composer-wrap">
+  <div id="signin-card" hidden>
+    <p><strong>Sign in with Google to start chatting.</strong> Any Google account works.</p>
+    <div id="signin-button"></div>
+  </div>
   <form id="composer">
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message"></textarea>
     <button id="action" type="submit" aria-label="Send" title="Send" disabled><svg class="icon" aria-hidden="true"><use id="action-icon" href="#i-send"/></svg></button>
@@ -235,6 +241,11 @@ const scroller = $("scroller");
 const log = $("log");
 const welcome = $("welcome");
 const input = $("input");
+// Credentials: a Google ID token when the server offers sign-in (kept in memory only; Google
+// issues a fresh one when it expires), otherwise the API key from Settings.
+let idToken = null;
+let googleSignIn = false;
+let signInNeeded = false;
 
 // Model output is untrusted. It reaches the page only through text nodes and textContent; this
 // file never parses a string as HTML, and the only markup it builds comes from fixed tag names.
@@ -554,7 +565,7 @@ function setBusy(busy, currentController = null) {
 }
 
 function updateAction() {
-  $("action").disabled = controller === null && !input.value.trim();
+  $("action").disabled = controller === null && (signInNeeded || !input.value.trim());
 }
 
 function requestBody() {
@@ -714,6 +725,7 @@ async function generate() {
 }
 
 function send(text) {
+  if (signInNeeded) return;
   // A failed exchange is replaced by the new message, so two user turns never run together.
   if (failed) {
     clearFailure();
@@ -811,10 +823,17 @@ $("reset").addEventListener("click", () => {
   saveSettings();
 });
 
-// Credentials: a Google ID token when the server offers sign-in (kept in memory only; Google
-// issues a fresh one when it expires), otherwise the API key from Settings.
-let idToken = null;
-let googleSignIn = false;
+
+// Until the visitor signs in, the card says so and nothing can be sent.
+function setSignInNeeded(on) {
+  signInNeeded = on;
+  $("signin-card").hidden = !on;
+  input.disabled = on;
+  input.placeholder = on ? "Sign in to start chatting" : "Message";
+  for (const b of document.querySelectorAll("#starters button")) b.disabled = on;
+  updateAction();
+  if (!on) input.focus();
+}
 
 function authHeaders() {
   const token = idToken ?? $("api-key").value.trim();
@@ -839,6 +858,7 @@ function loadModelName() {
 
 function setUpGoogle(clientId) {
   googleSignIn = true;
+  setSignInNeeded(true);
   const script = document.createElement("script");
   script.src = "https://accounts.google.com/gsi/client";
   script.async = true;
@@ -848,12 +868,13 @@ function setUpGoogle(clientId) {
       auto_select: true,
       callback: (r) => {
         idToken = r.credential;
-        $("signin").hidden = true;
+        setSignInNeeded(false);
         loadModelName();
       },
     });
-    google.accounts.id.renderButton($("signin"), { type: "standard", size: "medium", text: "signin_with" });
-    $("signin").hidden = false;
+    google.accounts.id.renderButton($("signin-button"), {
+      type: "standard", size: "large", text: "signin_with", shape: "pill",
+    });
     google.accounts.id.prompt();
   };
   document.head.append(script);
@@ -863,7 +884,7 @@ function setUpGoogle(clientId) {
 function signInAgain() {
   if (!googleSignIn) return;
   idToken = null;
-  $("signin").hidden = false;
+  setSignInNeeded(true);
   window.google?.accounts.id.prompt();
 }
 
