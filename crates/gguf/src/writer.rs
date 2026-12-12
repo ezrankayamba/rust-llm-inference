@@ -1,7 +1,9 @@
-//! Minimal GGUF v3 writer, used to build synthetic models for tests.
+//! Minimal GGUF v3 writer: synthetic models for tests, and `rli-quantize`'s output.
 
 use crate::Value;
 use rli_core::GgmlType;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 const ALIGN: usize = 32;
@@ -87,31 +89,35 @@ impl Writer {
         )
     }
 
+    /// Streams the file, so memory holds only the tensors already given, not a second copy.
     pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
-        let mut out = Vec::new();
-        out.extend(b"GGUF");
-        out.extend(3u32.to_le_bytes());
-        out.extend((self.tensors.len() as u64).to_le_bytes());
-        out.extend((self.kvs.len() as u64).to_le_bytes());
+        let mut head = Vec::new();
+        head.extend(b"GGUF");
+        head.extend(3u32.to_le_bytes());
+        head.extend((self.tensors.len() as u64).to_le_bytes());
+        head.extend((self.kvs.len() as u64).to_le_bytes());
         for (k, v) in &self.kvs {
-            put_str(&mut out, k);
-            out.extend(type_id(v).to_le_bytes());
-            put_value(&mut out, v);
+            put_str(&mut head, k);
+            head.extend(type_id(v).to_le_bytes());
+            put_value(&mut head, v);
         }
         let mut offset = 0usize;
         for (name, dims, ty, data) in &self.tensors {
-            put_str(&mut out, name);
-            out.extend((dims.len() as u32).to_le_bytes());
-            dims.iter().for_each(|d| out.extend(d.to_le_bytes()));
-            out.extend(ty.id().to_le_bytes());
-            out.extend((offset as u64).to_le_bytes());
+            put_str(&mut head, name);
+            head.extend((dims.len() as u32).to_le_bytes());
+            dims.iter().for_each(|d| head.extend(d.to_le_bytes()));
+            head.extend(ty.id().to_le_bytes());
+            head.extend((offset as u64).to_le_bytes());
             offset = (offset + data.len()).div_ceil(ALIGN) * ALIGN;
         }
-        out.resize(out.len().div_ceil(ALIGN) * ALIGN, 0);
+        let pad = |n: usize| vec![0u8; n.div_ceil(ALIGN) * ALIGN - n];
+        let mut out = BufWriter::new(File::create(path)?);
+        out.write_all(&head)?;
+        out.write_all(&pad(head.len()))?;
         for (_, _, _, data) in &self.tensors {
-            out.extend(data);
-            out.resize(out.len().div_ceil(ALIGN) * ALIGN, 0);
+            out.write_all(data)?;
+            out.write_all(&pad(data.len()))?;
         }
-        std::fs::write(path, out)
+        out.flush()
     }
 }

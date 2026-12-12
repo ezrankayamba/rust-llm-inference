@@ -4,6 +4,7 @@
 //! first file. Its tensor offsets then address the files as if they were concatenated, each
 //! starting where the one before it ends.
 
+pub mod quantize;
 pub mod writer;
 
 use memmap2::Mmap;

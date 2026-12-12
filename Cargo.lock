@@ -365,6 +365,7 @@ dependencies = [
 name = "rli"
 version = "0.3.0"
 dependencies = [
+ "rli-gguf",
  "rli-models",
 ]
 

@@ -12,3 +12,4 @@ cuda = ["rli-models/cuda"]
 
 [dependencies]
 rli-models.workspace = true
+rli-gguf.workspace = true

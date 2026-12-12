@@ -36,6 +36,13 @@ target/release/rli-server -m model.gguf --port 8080
 Useful flags: `--gpu-layers N` (`0` keeps everything on the CPU), `--threads N`, `--ctx N`,
 `--temp F`, and `--repack` (see below). `rli --help` lists the rest.
 
+## Quantizing
+
+`rli-quantize <in.gguf> <out.gguf> q8_0` rewrites a model's float weight matrices as Q8_0, about
+half of F16's size and close to it in quality; norms, metadata and the tokenizer are copied as
+they are. Useful for models exported only in F16 (minimal-llm's MiniGPT); llama.cpp's quantized
+files already load as they are.
+
 ## Docker
 
 `ezrankayamba/rli-server` is a CPU-only image of the server (linux/amd64 and linux/arm64) that
