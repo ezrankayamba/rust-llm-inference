@@ -35,6 +35,9 @@ enum PreTokenizer {
 enum Model {
     Spm {
         add_space_prefix: bool,
+        /// SentencePiece's `split_digits`: no merge makes a piece holding a digit, so every
+        /// digit is its own token (minimal-llm's v13, GGUF `minigpt.split_digits`).
+        split_digits: bool,
     },
     Bpe {
         pre: PreTokenizer,
@@ -139,6 +142,11 @@ impl Tokenizer {
         let model = match g.str("tokenizer.ggml.model")? {
             "llama" => Model::Spm {
                 add_space_prefix: opt_bool("tokenizer.ggml.add_space_prefix").unwrap_or(true),
+                split_digits: g
+                    .get("general.architecture")
+                    .and_then(Value::as_str)
+                    .and_then(|arch| opt_bool(&format!("{arch}.split_digits")))
+                    .unwrap_or(false),
             },
             "gpt2" => {
                 let pre_name = g
@@ -354,7 +362,9 @@ impl Tokenizer {
 
     fn encode_plain(&self, text: &str, at_start: bool, out: &mut Vec<u32>) {
         match &self.model {
-            Model::Spm { add_space_prefix } => {
+            Model::Spm {
+                add_space_prefix, ..
+            } => {
                 let mut s = String::with_capacity(text.len() + 3);
                 if *add_space_prefix && at_start {
                     s.push(SPM_SPACE);
@@ -406,8 +416,19 @@ impl Tokenizer {
         let mut alive = vec![true; n];
         // (score, leftmost first, left, right, end of right when pushed)
         let mut heap = BinaryHeap::new();
+        let split_digits = matches!(
+            self.model,
+            Model::Spm {
+                split_digits: true,
+                ..
+            }
+        );
         let push = |heap: &mut BinaryHeap<_>, l: usize, r: usize, end: &[usize]| {
-            if let Some(&id) = self.token_id.get(&text[start[l]..end[r]]) {
+            let piece = &text[start[l]..end[r]];
+            if split_digits && piece.bytes().any(|b| b.is_ascii_digit()) {
+                return;
+            }
+            if let Some(&id) = self.token_id.get(piece) {
                 let score = self.scores[id as usize];
                 heap.push((TotalF32(score), Reverse(l), r, end[r]));
             }
@@ -1193,6 +1214,7 @@ mod tests {
         Tokenizer {
             model: Model::Spm {
                 add_space_prefix: false,
+                split_digits: false,
             },
             scores: vec![0.0; tokens.len()],
             specials: vec![("<|end|>".to_owned(), 0), ("<think>".to_owned(), 1)],

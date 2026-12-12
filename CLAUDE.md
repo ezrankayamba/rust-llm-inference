@@ -54,7 +54,8 @@ Workspace crates (dependencies flow downward only):
   MiniGpt: Llama with QK-norm and value residual, layer l > 0 attending with λ0·v + λ1·v0 from
   `attn_v_mix`, CPU only),
   `model.rs` (decoder forward, KV `Session`, MoE routing, the `Accelerator` trait), `tokenizer.rs`
-  (SPM and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
+  (SPM, with SentencePiece's `split_digits` when the GGUF sets `<arch>.split_digits` (MiniGPT v13:
+  no merge makes a piece holding a digit), and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
   sequences, `split_seq`, V3's over Unicode classes generated into `unicode_classes.rs` by
   `scripts/gen_unicode_classes.py`), `chat.rs` (format chosen by
   fingerprinting the GGUF Jinja template, default system text read from it), `sampler.rs`, `tools.rs` (OpenAI tools in Qwen's Hermes format, and Spark's `ToolFormat` parsed without a grammar: schema subset, rendering, `<tool_call>`
