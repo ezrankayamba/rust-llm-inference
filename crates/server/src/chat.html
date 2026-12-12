@@ -241,8 +241,10 @@ const scroller = $("scroller");
 const log = $("log");
 const welcome = $("welcome");
 const input = $("input");
-// Credentials: a Google ID token when the server offers sign-in (kept in memory only; Google
-// issues a fresh one when it expires), otherwise the API key from Settings.
+// Credentials: a Google ID token when the server offers sign-in, otherwise the API key from
+// Settings. The token is kept in localStorage until it expires (an hour), so a reload stays
+// signed in; Google issues a fresh one after that.
+const TOKEN_KEY = "rli-google-id-token";
 let idToken = null;
 let googleSignIn = false;
 let signInNeeded = false;
@@ -843,7 +845,10 @@ function authHeaders() {
 function loadModelName() {
   fetch("v1/models", { headers: authHeaders() })
     .then((r) => {
-      if (r.status === 401) throw new Error(googleSignIn ? "Sign in to start" : "API key needed: see Settings");
+      if (r.status === 401) {
+        signInAgain();
+        throw new Error(googleSignIn ? "Sign in to start" : "API key needed: see Settings");
+      }
       return r.json();
     })
     .then((v) => {
@@ -856,9 +861,29 @@ function loadModelName() {
     });
 }
 
+// Seconds until a JWT's `exp`; -Infinity if it doesn't parse.
+function secondsLeft(jwt) {
+  try {
+    const b64 = jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(b64)).exp - Date.now() / 1000;
+  } catch {
+    return -Infinity;
+  }
+}
+
+function setIdToken(token) {
+  idToken = token;
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
 function setUpGoogle(clientId) {
   googleSignIn = true;
-  setSignInNeeded(true);
+  const saved = localStorage.getItem(TOKEN_KEY);
+  // A minute's margin, as the server allows for clock skew the other way.
+  if (saved && secondsLeft(saved) > 60) idToken = saved;
+  else setIdToken(null);
+  setSignInNeeded(!idToken);
   const script = document.createElement("script");
   script.src = "https://accounts.google.com/gsi/client";
   script.async = true;
@@ -867,7 +892,7 @@ function setUpGoogle(clientId) {
       client_id: clientId,
       auto_select: true,
       callback: (r) => {
-        idToken = r.credential;
+        setIdToken(r.credential);
         setSignInNeeded(false);
         loadModelName();
       },
@@ -875,7 +900,7 @@ function setUpGoogle(clientId) {
     google.accounts.id.renderButton($("signin-button"), {
       type: "standard", size: "large", text: "signin_with", shape: "pill",
     });
-    google.accounts.id.prompt();
+    if (!idToken) google.accounts.id.prompt();
   };
   document.head.append(script);
 }
@@ -883,7 +908,7 @@ function setUpGoogle(clientId) {
 // A 401 with a token means it expired or was refused: show the button and ask Google again.
 function signInAgain() {
   if (!googleSignIn) return;
-  idToken = null;
+  setIdToken(null);
   setSignInNeeded(true);
   window.google?.accounts.id.prompt();
 }
